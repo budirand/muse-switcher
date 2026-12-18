@@ -8,7 +8,7 @@ use crate::crypto_backup::{
 use crate::group_engine::{
   build_group_member_prompt, build_review_stage_instruction, evaluate_account_quota,
   execute_local_cli_turn, execute_openai_api_turn, execute_plugin_webhook, parse_at_mentions,
-  split_mention_tasks,
+  split_mention_tasks, split_mention_tasks_by_markup, strip_ui_chrome,
   parse_skill_markdown, scan_local_skills_directory, serialize_skill_markdown,
   slugify_skill_name, summarize_latest_round, validate_custom_plugin_manifest, AccountQuotaEval,
   EligibleMember,
@@ -3690,7 +3690,7 @@ impl AppManager {
           if acc.auth_state != "logged_out" && !st.account_errors.contains_key(&acc.id) {
             out.push(EligibleMember {
               key: m.clone(),
-              alias: acc.alias.clone(),
+              alias: acc.short_name(),
             });
           }
         }
@@ -3753,7 +3753,16 @@ impl AppManager {
     split_by_mention: bool,
   ) -> Result<ManagerSnapshot, String> {
     let (snap, _jobs) = self
-      .send_group_message_jobs(app, group_id, content, target_members, auto_channels, split_by_mention)
+      .send_group_message_jobs(
+        app,
+        group_id,
+        content,
+        target_members,
+        auto_channels,
+        split_by_mention,
+        false,
+        None,
+      )
       .await?;
     Ok(snap)
   }
@@ -3767,6 +3776,12 @@ impl AppManager {
     target_members: Option<Vec<MemberKey>>,
     auto_channels: Option<Vec<String>>,
     split_by_mention: bool,
+    // When true (Discord role/bot mentions resolved by ID), explicit
+    // targets are authoritative: "@alias" text in the content is never
+    // re-parsed for routing, so email aliases cannot mis-route.
+    authoritative_targets: bool,
+    // Pre-split per-member contents (Discord markup split), if any.
+    pre_split: Option<Vec<(MemberKey, String)>>,
   ) -> Result<(ManagerSnapshot, Vec<(EligibleMember, String)>), String> {
     if content.is_empty() {
       return Err("发送内容不能为空".into());
@@ -3780,8 +3795,21 @@ impl AppManager {
         return Err("当前群聊没有可用的在线成员".into());
       }
       let parsed = parse_at_mentions(&content, &eligible);
+      let authoritative = authoritative_targets
+        && target_members.as_ref().is_some_and(|t| !t.is_empty());
       let mut dispatch_list: Vec<(EligibleMember, Option<String>)> = Vec::new();
-      if parsed.mention_all {
+      if authoritative {
+        for k in target_members.clone().unwrap_or_default() {
+          if let Some(hit) = eligible.iter().find(|m| m.key == k) {
+            if !dispatch_list.iter().any(|(d, _)| d.key == k) {
+              dispatch_list.push((hit.clone(), None));
+            }
+          }
+        }
+        if dispatch_list.is_empty() {
+          dispatch_list = eligible.iter().cloned().map(|m| (m, None)).collect();
+        }
+      } else if parsed.mention_all {
         dispatch_list = eligible.iter().cloned().map(|m| (m, None)).collect();
       } else {
         let explicit = if !parsed.keys.is_empty() { parsed.keys } else { target_members.unwrap_or_default() };
@@ -3830,7 +3858,14 @@ impl AppManager {
       // keep their existing whole-message behavior). Falls back to the
       // whole message when parsing is ambiguous or auto-routing is involved.
       let split_contents: Vec<(MemberKey, String)> =
-        if split_by_mention && g_clone.workflow_mode == "parallel" {
+        if let Some(parts) = pre_split.filter(|parts| {
+          !parts.is_empty()
+            && dispatch_list
+              .iter()
+              .all(|(m, ch)| ch.is_none() && parts.iter().any(|(k, _)| *k == m.key))
+        }) {
+          parts
+        } else if split_by_mention && g_clone.workflow_mode == "parallel" {
           match split_mention_tasks(&content, &eligible) {
             Some(parts)
               if dispatch_list.iter().all(|(m, ch)| {
@@ -4237,7 +4272,9 @@ impl AppManager {
       let Some(p) = Self::eval_json(&wv, &poll_js).await else { continue };
       let state = p.get("state").and_then(|s| s.as_str()).unwrap_or("streaming");
       let transient = p.get("transient").and_then(|b| b.as_bool()).unwrap_or(false);
-      let txt = p.get("text").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
+      let txt = strip_ui_chrome(
+        p.get("text").and_then(|s| s.as_str()).unwrap_or("").trim(),
+      );
       if state == "streaming" {
         if !transient && !txt.is_empty() {
           last_real = txt.clone();
@@ -5330,20 +5367,43 @@ impl AppManager {
     if main_token.is_empty() {
       return Err("Main bot token is not configured".into());
     }
-    let (channel_id, wanted) = {
+    let (channel_id, wanted, stored_role_ids) = {
       let st = self.inner.lock().await;
       let group = Self::discord_group_locked(&st).ok_or("No group chat exists yet")?;
       let eligible = Self::eligible_members_locked(&st, &group);
-      let mut wanted: Vec<(String, String)> =
-        eligible.iter().map(|m| (m.key.key_id(), m.alias.clone())).collect();
-      wanted.push(("semua".into(), "semua".into()));
-      (st.store.discord_bridge.channel_id.clone(), wanted)
+      // (key, short role name, old names to match/rename: full email
+      // alias from earlier syncs, account email)
+      let mut wanted: Vec<(String, String, Vec<String>)> = eligible
+        .iter()
+        .map(|m| {
+          let mut old: Vec<String> = Vec::new();
+          if m.key.kind == "muse" {
+            if let Some(acc) = st.store.accounts.iter().find(|a| a.id == m.key.id) {
+              if acc.alias != m.alias {
+                old.push(acc.alias.clone());
+              }
+              if let Some(em) = &acc.email {
+                if em != &m.alias && !old.contains(em) {
+                  old.push(em.clone());
+                }
+              }
+            }
+          }
+          (m.key.key_id(), m.alias.clone(), old)
+        })
+        .collect();
+      wanted.push(("semua".into(), "semua".into(), Vec::new()));
+      (
+        st.store.discord_bridge.channel_id.clone(),
+        wanted,
+        st.store.discord_bridge.role_ids.clone(),
+      )
     };
     if channel_id.is_empty() {
       return Err("Channel ID is not configured".into());
     }
     let guild_id = discord::channel_guild_id(&main_token, &channel_id).await?;
-    let roles = discord::sync_roles(&main_token, &guild_id, &wanted).await?;
+    let roles = discord::sync_roles(&main_token, &guild_id, &wanted, &stored_role_ids).await?;
     {
       let mut st = self.inner.lock().await;
       st.store.discord_bridge.guild_id = guild_id;
@@ -5354,7 +5414,7 @@ impl AppManager {
     let msg = format!(
       "Synced {} mentionable role(s): {}",
       roles.len(),
-      wanted.iter().map(|(_, n)| format!("@{n}")).collect::<Vec<_>>().join(", ")
+      wanted.iter().map(|(_, n, _)| format!("@{n}")).collect::<Vec<_>>().join(", ")
     );
     self.discord_log(app, msg.clone()).await;
     Ok(msg)
@@ -5537,7 +5597,7 @@ impl AppManager {
     let mut last_sent = String::new();
     loop {
       tokio::time::sleep(Duration::from_millis(2500)).await;
-      let (status, content, error) = {
+      let (status, raw_content, error) = {
         let st = self.inner.lock().await;
         match st
           .store
@@ -5550,6 +5610,7 @@ impl AppManager {
           None => return,
         }
       };
+      let content = strip_ui_chrome(&raw_content);
       let done = status == "done" || status == "error" || status == "needs_auth";
       if !done {
         if streaming && !content.trim().is_empty() && content != last_sent {
@@ -5723,6 +5784,9 @@ impl AppManager {
       )
     };
     let mut targets: Vec<MemberKey> = Vec::new();
+    // Exact Discord mention markup -> member, for ID-based routing and
+    // markup-position task splitting (never re-parse "@email" text).
+    let mut markups: Vec<(String, MemberKey, String)> = Vec::new();
     let mut mention_all = false;
     let lower = content_raw.to_lowercase();
     if lower.contains("@semua") || lower.contains("@all") || lower.contains("@everyone") {
@@ -5736,6 +5800,7 @@ impl AppManager {
           if !targets.contains(&m.key) {
             targets.push(m.key.clone());
           }
+          markups.push((format!("<@&{role_id}>"), m.key.clone(), m.alias.clone()));
         }
       }
     }
@@ -5747,6 +5812,8 @@ impl AppManager {
           if !targets.contains(&m.key) {
             targets.push(m.key.clone());
           }
+          markups.push((format!("<@{bot_uid}>"), m.key.clone(), m.alias.clone()));
+          markups.push((format!("<@!{bot_uid}>"), m.key.clone(), m.alias.clone()));
         }
       }
     }
@@ -5797,9 +5864,17 @@ impl AppManager {
 
     // Control commands.
     let find_member = |text: &str| -> Option<EligibleMember> {
+      // Role/bot mentions already resolved by ID win over text matching.
+      if let Some(k) = targets.first() {
+        if let Some(m) = eligible.iter().find(|e| &e.key == k) {
+          return Some(m.clone());
+        }
+      }
+      let lower_text = text.to_lowercase();
       eligible
         .iter()
-        .find(|e| text.to_lowercase().contains(&format!("@{}", e.alias.to_lowercase())))
+        .filter(|e| lower_text.contains(&format!("@{}", e.alias.to_lowercase())))
+        .max_by_key(|e| e.alias.len())
         .cloned()
     };
     if let Some(cmd) = content.strip_prefix('!') {
@@ -5962,6 +6037,19 @@ impl AppManager {
       format!("Discord message from {requester_name} in #{channel_id}: {}", prompt.chars().take(120).collect::<String>()),
     )
     .await;
+    let authoritative = mention_all || !targets.is_empty() || mapping.is_some();
+    // Split by exact markup positions in the raw Discord content.
+    // Attachment note is appended to every assignment afterwards.
+    let pre_split = if authoritative && !markups.is_empty() {
+      split_mention_tasks_by_markup(&content_raw, &markups).map(|parts| {
+        parts
+          .into_iter()
+          .map(|(k, c)| (k, format!("{c}{attachment_note}")))
+          .collect::<Vec<_>>()
+      })
+    } else {
+      None
+    };
     match self
       .send_group_message_jobs(
         app,
@@ -5970,6 +6058,8 @@ impl AppManager {
         target_members,
         None,
         true, // split tasks by mention
+        authoritative,
+        pre_split,
       )
       .await
     {

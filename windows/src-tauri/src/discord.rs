@@ -369,13 +369,16 @@ pub async fn channel_guild_id(token: &str, channel_id: &str) -> Result<String, S
     .ok_or_else(|| "Channel has no guild_id (is it a server text channel?)".to_string())
 }
 
-/// Create/refresh mentionable roles named after each member (+ semua).
-/// Returns map key -> role_id. Needs Manage Roles; bot role must sit
-/// above the created roles to edit them later.
+/// Create/refresh mentionable roles named after each member's short
+/// name (+ semua). Existing roles are reused and RENAMED: first by
+/// stored role id, then by old name (e.g. a full-email role name from
+/// an earlier sync), then by current name. Returns key -> role_id.
+/// Needs Manage Roles; bot role must sit above the roles to edit them.
 pub async fn sync_roles(
   token: &str,
   guild_id: &str,
-  wanted: &[(String, String)], // (key, role name)
+  wanted: &[(String, String, Vec<String>)], // (key, role name, old names)
+  stored_role_ids: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, String> {
   let existing = rest_json(
     token,
@@ -385,6 +388,7 @@ pub async fn sync_roles(
   )
   .await?;
   let mut by_name: HashMap<String, String> = HashMap::new();
+  let mut name_by_id: HashMap<String, String> = HashMap::new();
   if let Some(arr) = existing.as_array() {
     for r in arr {
       if let (Some(name), Some(id)) = (
@@ -392,21 +396,34 @@ pub async fn sync_roles(
         r.get("id").and_then(|i| i.as_str()),
       ) {
         by_name.insert(name.to_lowercase(), id.to_string());
+        name_by_id.insert(id.to_string(), name.to_string());
       }
     }
   }
   let mut out = HashMap::new();
-  for (key, name) in wanted {
-    if let Some(id) = by_name.get(&name.to_lowercase()) {
-      // Ensure mentionable.
+  for (key, name, old_names) in wanted {
+    let existing_id = stored_role_ids
+      .get(key)
+      .filter(|id| name_by_id.contains_key(*id))
+      .cloned()
+      .or_else(|| {
+        old_names
+          .iter()
+          .find_map(|old| by_name.get(&old.to_lowercase()).cloned())
+      })
+      .or_else(|| by_name.get(&name.to_lowercase()).cloned());
+    if let Some(id) = existing_id {
+      // Rename to the short name (no-op when already correct) and
+      // ensure mentionable, keeping the same role id so old mentions
+      // in channel history keep routing to this member.
       let _ = rest_json(
         token,
         reqwest::Method::PATCH,
         &format!("/guilds/{guild_id}/roles/{id}"),
-        Some(json!({ "mentionable": true })),
+        Some(json!({ "name": name, "mentionable": true })),
       )
       .await;
-      out.insert(key.clone(), id.clone());
+      out.insert(key.clone(), id);
     } else {
       let created = rest_json(
         token,

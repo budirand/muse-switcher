@@ -67,6 +67,32 @@ pub struct MuseAccountRecord {
 }
 
 impl MuseAccountRecord {
+  /// Short display name for group chat / Discord roles / webhooks.
+  /// A user-set alias wins; an auto alias (full email) falls back to
+  /// the profile display name, then the email local part, so Discord
+  /// never shows "@user@dropmail.us" when a short name exists.
+  pub fn short_name(&self) -> String {
+    let alias = self.alias.trim();
+    if !self.auto_alias && !alias.is_empty() && !alias.contains('@') {
+      return alias.to_string();
+    }
+    if let Some(dn) = self.display_name.as_deref().map(str::trim) {
+      if !dn.is_empty() && !dn.contains('@') {
+        return dn.to_string();
+      }
+    }
+    if let Some((local, _)) = alias.split_once('@') {
+      if !local.is_empty() {
+        return local.to_string();
+      }
+    }
+    if alias.is_empty() {
+      "Muse".to_string()
+    } else {
+      alias.to_string()
+    }
+  }
+
   pub fn auto_approve_mode_effective(&self) -> &'static str {
     match self.auto_approve_mode.as_str() {
       "filtered" => "filtered",

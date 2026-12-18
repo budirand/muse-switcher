@@ -97,31 +97,211 @@ pub fn evaluate_account_quota(acc: &MuseAccountRecord) -> AccountQuotaEval {
   }
 }
 
+/// Boundary-aware mention parsing (mirrors parseAtMentions in
+/// src/shared/group-engine.ts). Aliases may be full email addresses
+/// containing '@' and '.'; a naive substring search mis-routes those
+/// (e.g. "@mio@dropmail.us" also contains "@dropmail...", and a short
+/// alias like "mio" is a prefix of the email). Scan '@' tokens left to
+/// right, longest alias first, and consume a matched mention so its
+/// inner '@' is never re-scanned.
 pub fn parse_at_mentions(text: &str, eligible: &[EligibleMember]) -> ParsedMentions {
   let lower = text.to_lowercase();
-  if lower.contains("@all") || text.contains("@全体") || text.contains("@所有人") {
-    return ParsedMentions {
-      keys: vec![],
-      channels: vec![],
-      mention_all: true,
-    };
+  if lower.len() != text.len() {
+    return ParsedMentions { keys: vec![], channels: vec![], mention_all: false };
   }
-  let mut keys = Vec::new();
-  let mut channels = Vec::new();
-  if lower.contains("@muse") {
-    channels.push("muse".to_string());
-  }
-  for m in eligible {
-    let needle = format!("@{}", m.alias.to_lowercase());
-    if !m.alias.trim().is_empty() && lower.contains(&needle) && !keys.contains(&m.key) {
-      keys.push(m.key.clone());
+  let mut sorted: Vec<&EligibleMember> = eligible.iter().collect();
+  sorted.sort_by_key(|m| std::cmp::Reverse(m.alias.len()));
+  let mut keys: Vec<MemberKey> = Vec::new();
+  let mut channels: Vec<String> = Vec::new();
+  let mut mention_all = false;
+  let bytes = text.as_bytes();
+  let mut idx = 0usize;
+  while idx < text.len() {
+    if bytes[idx] != b'@' {
+      idx += text[idx..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+      continue;
+    }
+    let prev_alnum = idx > 0
+      && text[..idx].chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+    if prev_alnum {
+      idx += 1;
+      continue;
+    }
+    let after = &lower[idx + 1..];
+    let after_orig = &text[idx + 1..];
+    let all_hit = ["全体成员", "全体", "所有人", "semua"]
+      .iter()
+      .find(|w| after_orig.starts_with(**w))
+      .map(|w| w.len())
+      .or_else(|| {
+        if after.starts_with("all")
+          && !after[3..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '@')
+        {
+          Some(3)
+        } else {
+          None
+        }
+      });
+    if let Some(n) = all_hit {
+      mention_all = true;
+      idx += 1 + n;
+      continue;
+    }
+    let mut matched = false;
+    for m in &sorted {
+      let alias = m.alias.trim();
+      if alias.is_empty() {
+        continue;
+      }
+      let alias_lower = alias.to_lowercase();
+      if alias_lower.len() != alias.len() || !after.starts_with(&alias_lower) {
+        continue;
+      }
+      let next = after_orig[alias.len()..].chars().next();
+      let last_alnum = alias.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+      // "@mio@dropmail.us" is an email token, not a mention of short
+      // alias "mio" (the full-email alias, sorted first, wins instead).
+      if next == Some('@') {
+        continue;
+      }
+      if last_alnum && next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+        continue;
+      }
+      if !keys.contains(&m.key) {
+        keys.push(m.key.clone());
+      }
+      idx += 1 + alias.len();
+      matched = true;
+      break;
+    }
+    if matched {
+      continue;
+    }
+    for (label, kind) in [("muse", "muse"), ("api", "api"), ("cli", "cli")] {
+      if after.starts_with(label)
+        && !after[label.len()..]
+          .chars()
+          .next()
+          .is_some_and(|c| c.is_ascii_alphanumeric() || c == '@')
+      {
+        if !channels.iter().any(|c| c == kind) {
+          channels.push(kind.to_string());
+        }
+        idx += 1 + label.len();
+        matched = true;
+        break;
+      }
+    }
+    if !matched {
+      idx += 1;
     }
   }
-  ParsedMentions {
-    keys,
-    channels,
-    mention_all: false,
+  ParsedMentions { keys, channels, mention_all }
+}
+
+/// Strip scraped muse.ai UI chrome lines (exact standalone lines in the
+/// trailing block, e.g. "Muse\nConnected\nApprovals history") from a
+/// reply. Only exact whole-line matches at the end are removed, so
+/// legitimate content mentioning these words is untouched. Mirrors
+/// stripUiChrome in src/shared/group-engine.ts.
+pub fn strip_ui_chrome(text: &str) -> String {
+  const CHROME: &[&str] = &[
+    "muse", "connected", "approvals history", "approvals", "idle",
+    "copy", "copy code", "regenerate", "retry", "share", "edit",
+    "like", "dislike", "消息", "已连接", "已阅读", "检查下载",
+    "复制", "重新生成", "重试", "分享", "编辑",
+  ];
+  let mut lines: Vec<&str> = text.trim_end().lines().collect();
+  while let Some(last) = lines.last() {
+    let t = last
+      .trim()
+      .trim_end_matches(|c: char| c == '.' || c == '…' || c.is_whitespace())
+      .to_lowercase();
+    if t.is_empty() || CHROME.contains(&t.as_str()) {
+      lines.pop();
+    } else {
+      break;
+    }
   }
+  lines.join("\n").trim_end().to_string()
+}
+
+/// Split a Discord message by exact mention markup ("<@&roleId>" /
+/// "<@botId>") positions instead of "@alias" text, so email aliases
+/// cannot mis-route. `markups` is (markup, member key, alias); alias is
+/// used to render any markup left inside a segment as "@alias".
+/// Returns per-member contents (shared context + own task) when at
+/// least two distinct members are mentioned with non-empty tasks, a
+/// single assignment with the mention removed for one member, or None
+/// when ambiguous (caller falls back to whole-message delivery).
+pub fn split_mention_tasks_by_markup(
+  content: &str,
+  markups: &[(String, MemberKey, String)],
+) -> Option<Vec<(MemberKey, String)>> {
+  let mut hits: Vec<(usize, usize, usize)> = Vec::new(); // start, end, markup idx
+  for (mi, (markup, _, _)) in markups.iter().enumerate() {
+    if markup.is_empty() {
+      continue;
+    }
+    let mut from = 0;
+    while let Some(rel) = content[from..].find(markup.as_str()) {
+      let idx = from + rel;
+      hits.push((idx, idx + markup.len(), mi));
+      from = idx + markup.len();
+    }
+  }
+  if hits.is_empty() {
+    return None;
+  }
+  hits.sort_by_key(|h| h.0);
+  let render = |raw: &str| -> String {
+    let mut out = raw.to_string();
+    for (markup, _, alias) in markups {
+      out = out.replace(markup.as_str(), &format!("@{alias}"));
+    }
+    out
+  };
+  let mut distinct: Vec<MemberKey> = Vec::new();
+  for h in &hits {
+    let k = &markups[h.2].1;
+    if !distinct.contains(k) {
+      distinct.push(k.clone());
+    }
+  }
+  if distinct.len() == 1 {
+    // Single mention: the member gets the message with the mention
+    // markup removed, so the prompt never shows a confusing "@email".
+    let mut cleaned = content.to_string();
+    for (markup, _, _) in markups {
+      cleaned = cleaned.replace(markup.as_str(), " ");
+    }
+    let task = clean_task_segment(&cleaned);
+    if task.is_empty() {
+      return None;
+    }
+    return Some(vec![(distinct[0].clone(), task)]);
+  }
+  let shared = clean_task_segment(&render(&content[..hits[0].0]));
+  let mut out: Vec<(MemberKey, String)> = Vec::new();
+  for (i, hit) in hits.iter().enumerate() {
+    let seg_end = if i + 1 < hits.len() { hits[i + 1].0 } else { content.len() };
+    let task = clean_task_segment(&render(&content[hit.1..seg_end]));
+    if task.is_empty() {
+      return None;
+    }
+    let key = markups[hit.2].1.clone();
+    if let Some(existing) = out.iter_mut().find(|(k, _)| *k == key) {
+      existing.1 = format!("{}\n{task}", existing.1);
+    } else {
+      let text = if shared.is_empty() {
+        task
+      } else {
+        format!("[Shared context]\n{shared}\n\n[Your task]\n{task}")
+      };
+      out.push((key, text));
+    }
+  }
+  Some(out)
 }
 
 pub fn build_review_stage_instruction(
@@ -256,7 +436,7 @@ pub fn split_mention_tasks(
       let idx = from + rel;
       let prev_ok = idx == 0 || !content[..idx].chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
       let next = content[idx + routing.len()..].chars().next();
-      if prev_ok && !next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+      if prev_ok && next != Some('@') && !next.is_some_and(|c| c.is_ascii_alphanumeric()) {
         return None;
       }
       from = idx + routing.len();
@@ -281,7 +461,10 @@ pub fn split_mention_tasks(
       let prev_ok = idx == 0 || !content[..idx].chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
       let next = content[end..].chars().next();
       let last_alnum = alias.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
-      if prev_ok && !(last_alnum && next.is_some_and(|c| c.is_ascii_alphanumeric())) {
+      if prev_ok
+        && next != Some('@')
+        && !(last_alnum && next.is_some_and(|c| c.is_ascii_alphanumeric()))
+      {
         hits.push((idx, end, mi));
       }
       from = end;

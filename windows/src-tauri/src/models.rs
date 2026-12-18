@@ -750,6 +750,15 @@ pub struct DiscordBridgeConfig {
   pub guild_id: String,
   #[serde(default)]
   pub auto_connect: bool,
+  /// Reaction receipts on command messages (⏳/✅/❌).
+  #[serde(default = "default_true")]
+  pub reaction_receipts: bool,
+  /// Sensitive-action approval via Discord buttons.
+  #[serde(default = "default_true")]
+  pub sensitive_approval: bool,
+  /// Discord user id allowed to press approval buttons.
+  #[serde(default)]
+  pub approver_user_id: String,
 }
 
 fn default_notify_threshold() -> i64 { 60 }
@@ -768,7 +777,86 @@ impl Default for DiscordBridgeConfig {
       role_ids: HashMap::new(),
       guild_id: String::new(),
       auto_connect: false,
+      reaction_receipts: true,
+      sensitive_approval: true,
+      approver_user_id: String::new(),
     }
+  }
+}
+
+/// Telegram Bridge plugin config. Token encrypted like Discord's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramBridgeConfig {
+  #[serde(default)]
+  pub bot_token_enc: String,
+  /// Only messages from this chat id are accepted (access control).
+  #[serde(default)]
+  pub chat_id: String,
+  #[serde(default)]
+  pub group_id: String,
+  #[serde(default = "default_true")]
+  pub streaming: bool,
+  #[serde(default = "default_true")]
+  pub notify_on_complete: bool,
+  #[serde(default = "default_notify_threshold")]
+  pub notify_threshold_secs: i64,
+  #[serde(default)]
+  pub auto_connect: bool,
+}
+
+impl Default for TelegramBridgeConfig {
+  fn default() -> Self {
+    Self {
+      bot_token_enc: String::new(),
+      chat_id: String::new(),
+      group_id: String::new(),
+      streaming: true,
+      notify_on_complete: true,
+      notify_threshold_secs: 60,
+      auto_connect: false,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramBridgeConfigView {
+  pub has_bot_token: bool,
+  pub chat_id: String,
+  pub group_id: String,
+  pub streaming: bool,
+  pub notify_on_complete: bool,
+  pub notify_threshold_secs: i64,
+  pub auto_connect: bool,
+}
+
+impl TelegramBridgeConfig {
+  pub fn view(&self) -> TelegramBridgeConfigView {
+    TelegramBridgeConfigView {
+      has_bot_token: !self.bot_token_enc.is_empty(),
+      chat_id: self.chat_id.clone(),
+      group_id: self.group_id.clone(),
+      streaming: self.streaming,
+      notify_on_complete: self.notify_on_complete,
+      notify_threshold_secs: self.notify_threshold_secs,
+      auto_connect: self.auto_connect,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramBridgeState {
+  pub status: String,
+  pub bot_username: Option<String>,
+  pub log: Vec<String>,
+  pub error: Option<String>,
+}
+
+impl Default for TelegramBridgeState {
+  fn default() -> Self {
+    Self { status: "disconnected".into(), bot_username: None, log: Vec::new(), error: None }
   }
 }
 
@@ -787,6 +875,9 @@ pub struct DiscordBridgeConfigView {
   pub role_ids: HashMap<String, String>,
   pub guild_id: String,
   pub auto_connect: bool,
+  pub reaction_receipts: bool,
+  pub sensitive_approval: bool,
+  pub approver_user_id: String,
 }
 
 impl DiscordBridgeConfig {
@@ -803,6 +894,9 @@ impl DiscordBridgeConfig {
       role_ids: self.role_ids.clone(),
       guild_id: self.guild_id.clone(),
       auto_connect: self.auto_connect,
+      reaction_receipts: self.reaction_receipts,
+      sensitive_approval: self.sensitive_approval,
+      approver_user_id: self.approver_user_id.clone(),
     }
   }
 }
@@ -860,6 +954,9 @@ pub struct MuseStoreFile {
   /// Discord Bridge config (encrypted tokens). Local only.
   #[serde(default)]
   pub discord_bridge: DiscordBridgeConfig,
+  /// Telegram Bridge config (encrypted token). Local only.
+  #[serde(default)]
+  pub telegram_bridge: TelegramBridgeConfig,
 }
 
 fn default_store_ver() -> i32 {
@@ -898,6 +995,8 @@ pub struct ManagerSnapshot {
   pub auto_approve_log: Vec<AutoApproveLogEntry>,
   pub discord_config: DiscordBridgeConfigView,
   pub discord_state: DiscordBridgeState,
+  pub telegram_config: TelegramBridgeConfigView,
+  pub telegram_state: TelegramBridgeState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1209,6 +1308,22 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       bundled_skills: None,
       updated_at_ms: ts,
     },
+    PluginRecord {
+      id: "builtin-telegram-bridge".into(),
+      name: "Telegram Bridge".into(),
+      version: "1.0.0".into(),
+      description: "Connect a Telegram bot to your Muse group chat. Mention members with @shortname, split tasks per mention, stream replies, control with !commands. Only your configured chat ID is accepted.".into(),
+      author: "Muse Switcher".into(),
+      builtin: true,
+      enabled: false,
+      category: "connector".into(),
+      config: HashMap::new(),
+      custom_css: None,
+      slash_commands: None,
+      webhooks: None,
+      bundled_skills: None,
+      updated_at_ms: ts,
+    },
   ]
 }
 
@@ -1345,6 +1460,7 @@ pub fn create_default_store() -> MuseStoreFile {
     settings: AppSettings::default(),
     auto_approve_log: vec![],
     discord_bridge: DiscordBridgeConfig::default(),
+    telegram_bridge: TelegramBridgeConfig::default(),
   }
 }
 

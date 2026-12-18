@@ -18,11 +18,12 @@ use crate::models::{
   merge_site_adapters, now_ms, resolve_adapter_for_host, save_store_atomic, AccountBotState,
   AccountPageError, AccountProxyState, AutoApproveLogEntry, BackupPayload, CookieSpec, DownloadItemRecord, ExternalAgentRecord,
   GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupSharedSkill, ManagerSnapshot, MemberKey,
-  DiscordBridgeState, DiscordChannelMapping, MuseAccountRecord, MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState,
+  DiscordBridgeState, DiscordChannelMapping, MuseAccountRecord, MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState, TelegramBridgeState,
   SiteAdapterConfig, SiteAdaptersSnapshot, SkillRecord, SyncImportSummary, UpdateState,
   WebDavConfig,
 };
 use crate::discord::{self, GatewayKind};
+use crate::telegram;
 use crate::muse_scripts;
 use crate::updater::{download_and_launch_windows_installer, fetch_latest_github_release};
 use serde_json::{json, Value};
@@ -87,14 +88,30 @@ struct InnerState {
   group_context_synced: HashMap<String, String>,
   discord_state: DiscordBridgeState,
   discord_stop_members: HashSet<String>,
+  telegram_state: TelegramBridgeState,
+  /// Pending Discord sensitive approvals: approval_id -> record.
+  pending_approvals: HashMap<String, PendingApproval>,
   downloads: Vec<DownloadItemRecord>,
   pending_dl_by_url: HashMap<String, VecDeque<(String, PathBuf)>>,
   relay_state: RelayState,
 }
 
+pub struct PendingApproval {
+  pub account_id: String,
+  pub card_id: String,
+  pub category: String,
+  pub summary: String,
+  pub channel_id: String,
+  pub message_id: String,
+  pub telegram_chat_id: String,
+  pub telegram_message_id: i64,
+  pub created_ms: i64,
+}
+
 pub struct AppManager {
   inner: Mutex<InnerState>,
   discord: Mutex<discord::DiscordRuntime>,
+  telegram: Mutex<telegram::TelegramRuntime>,
 }
 
 impl AppManager {
@@ -115,6 +132,7 @@ impl AppManager {
 
     Self {
       discord: Mutex::new(discord::DiscordRuntime::default()),
+      telegram: Mutex::new(telegram::TelegramRuntime::default()),
       inner: Mutex::new(InnerState {
         user_data_dir: base,
         store_path,
@@ -147,6 +165,8 @@ impl AppManager {
         group_context_synced: HashMap::new(),
         discord_state: DiscordBridgeState::default(),
         discord_stop_members: HashSet::new(),
+        telegram_state: TelegramBridgeState::default(),
+        pending_approvals: HashMap::new(),
         downloads: Vec::new(),
         pending_dl_by_url: HashMap::new(),
         relay_state: RelayState::idle(17420),
@@ -218,6 +238,8 @@ impl AppManager {
       auto_approve_log: st.store.auto_approve_log.clone(),
       discord_config: st.store.discord_bridge.view(),
       discord_state: st.discord_state.clone(),
+      telegram_config: st.store.telegram_bridge.view(),
+      telegram_state: st.telegram_state.clone(),
     }
   }
 
@@ -1184,6 +1206,8 @@ impl AppManager {
         .and_then(|p| p.config.get("extraDangerKeywords"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+      let discord_approval = st.store.discord_bridge.sensitive_approval
+        && st.store.plugins.iter().any(|p| p.id == "builtin-discord-bridge" && p.enabled);
       let slash_enabled = st
         .store
         .plugins
@@ -1221,12 +1245,13 @@ impl AppManager {
         .collect::<Vec<_>>()
         .join("\n");
       let js = format!(
-        "(() => {{ window.__museAutoApprove = {}; window.__museAutoApproveMode = {}; window.__museAutoApproveBackground = {}; window.__museAutoApproveCooldownMs = {}; window.__museAutoApproveExtraDanger = {}; window.__museSlashEnabled = {}; window.__museSlashItems = {}; let st = document.getElementById('__muse_plugin_css__'); if (!st) {{ st = document.createElement('style'); st.id = '__muse_plugin_css__'; (document.head || document.documentElement).appendChild(st); }} st.textContent = {}; }})();",
+        "(() => {{ window.__museAutoApprove = {}; window.__museAutoApproveMode = {}; window.__museAutoApproveBackground = {}; window.__museAutoApproveCooldownMs = {}; window.__museAutoApproveExtraDanger = {}; window.__museDiscordApproval = {}; window.__museSlashEnabled = {}; window.__museSlashItems = {}; let st = document.getElementById('__muse_plugin_css__'); if (!st) {{ st = document.createElement('style'); st.id = '__muse_plugin_css__'; (document.head || document.documentElement).appendChild(st); }} st.textContent = {}; }})();",
         if auto_enabled { "true" } else { "false" },
         serde_json::to_string(auto_mode).unwrap_or_else(|_| "\"off\"".into()),
         if is_foreground { "false" } else { "true" },
         cooldown_ms,
         serde_json::to_string(extra_danger).unwrap_or_else(|_| "\"\"".into()),
+        if discord_approval { "true" } else { "false" },
         if slash_enabled { "true" } else { "false" },
         serde_json::to_string(&slash_items).unwrap_or_else(|_| "[]".into()),
         serde_json::to_string(&css_blocks).unwrap_or_else(|_| "\"\"".into()),
@@ -1488,10 +1513,13 @@ impl AppManager {
   ) {
     let on_ids: Vec<String> = {
       let st = self.inner.lock().await;
+      let approval_watch = st.store.discord_bridge.sensitive_approval
+        && st.store.plugins.iter().any(|p| p.id == "builtin-discord-bridge" && p.enabled)
+        && !st.store.discord_bridge.approver_user_id.is_empty();
       st.store
         .accounts
         .iter()
-        .filter(|a| a.auto_approve_on() && a.auth_state != "logged_out")
+        .filter(|a| (a.auto_approve_on() || approval_watch) && a.auth_state != "logged_out")
         .map(|a| a.id.clone())
         .collect()
     };
@@ -1563,6 +1591,16 @@ impl AppManager {
         let _ = self.discord_connect(app).await;
       }
     }
+    {
+      let should = {
+        let st = self.inner.lock().await;
+        st.store.telegram_bridge.auto_connect
+          && st.store.plugins.iter().any(|p| p.id == "builtin-telegram-bridge" && p.enabled)
+      };
+      if should {
+        let _ = self.telegram_connect(app).await;
+      }
+    }
 
     // 5s live probe loop (foreground + lightweight background needs_auth check)
     let mgr_probe = Arc::clone(self);
@@ -1623,6 +1661,7 @@ impl AppManager {
         for id in drain_ids {
           mgr_probe.drain_auto_approve_log(&app_probe, &id).await;
         }
+        mgr_probe.drain_sensitive_approvals(&app_probe).await;
         // Rotate over-bound auto-approve accounts in every ~45s.
         if tick % 9 == 0 {
           mgr_probe.ensure_auto_approve_views(&app_probe, true).await;
@@ -3149,6 +3188,9 @@ impl AppManager {
         if pid == "builtin-discord-bridge" && !en {
           self.discord_disconnect(app).await;
         }
+        if pid == "builtin-telegram-bridge" && !en {
+          self.telegram_disconnect(app).await;
+        }
         self.sync_plugins_to_all(app).await;
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -3300,6 +3342,20 @@ impl AppManager {
           st.notice = Some(msg);
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      // ---- Telegram Bridge plugin ----
+      "updateTelegramConfig" => {
+        self.telegram_update_config(app, &arg0).await?;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+      "telegramConnect" => {
+        self.telegram_connect(app).await?;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+      "telegramDisconnect" => {
+        self.telegram_disconnect(app).await;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
       }
 
       // ---- Settings & Adapters ----
@@ -3762,6 +3818,7 @@ impl AppManager {
         split_by_mention,
         false,
         None,
+        None,
       )
       .await?;
     Ok(snap)
@@ -3782,6 +3839,8 @@ impl AppManager {
     authoritative_targets: bool,
     // Pre-split per-member contents (Discord markup split), if any.
     pre_split: Option<Vec<(MemberKey, String)>>,
+    // One-off Collaboration mode override (/parallel /review /a2a).
+    workflow_override: Option<String>,
   ) -> Result<(ManagerSnapshot, Vec<(EligibleMember, String)>), String> {
     if content.is_empty() {
       return Err("发送内容不能为空".into());
@@ -3789,7 +3848,10 @@ impl AppManager {
     let (workflow_mode, jobs) = {
       let mut st = self.inner.lock().await;
       let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("未找到群聊")?;
-      let g_clone = st.store.group_chats[g_idx].clone();
+      let mut g_clone = st.store.group_chats[g_idx].clone();
+      if let Some(mode) = &workflow_override {
+        g_clone.workflow_mode = mode.clone();
+      }
       let eligible = Self::eligible_members_locked(&st, &g_clone);
       if eligible.is_empty() {
         return Err("当前群聊没有可用的在线成员".into());
@@ -3922,17 +3984,19 @@ impl AppManager {
     let app_c = app.clone();
     if workflow_mode == "review" && jobs.len() >= 2 {
       tauri::async_runtime::spawn(async move {
-        mgr.run_review_pipeline(&app_c, &group_id, &content, jobs).await;
+        mgr.run_review_pipeline(&app_c, &group_id, &content, jobs, workflow_override.clone()).await;
       });
     } else {
+      let workflow_override = workflow_override.clone();
       for (member, msg_id, auto_ch, member_content) in jobs {
         let m_c = Arc::clone(&mgr);
         let a_c = app_c.clone();
         let gid_c = group_id.clone();
         let raw_c = member_content;
+        let wo_c = workflow_override.clone();
         tauri::async_runtime::spawn(async move {
           let _ = m_c
-            .run_member_turn_with_failover(&a_c, &gid_c, member, &msg_id, &raw_c, None, 0, auto_ch)
+            .run_member_turn_with_failover(&a_c, &gid_c, member, &msg_id, &raw_c, None, 0, auto_ch, wo_c)
             .await;
         });
       }
@@ -3976,7 +4040,7 @@ impl AppManager {
     let app_c = app.clone();
     tauri::async_runtime::spawn(async move {
       let _ = mgr
-        .run_member_turn_with_failover(&app_c, &group_id, member, &message_id, &raw_content, None, 0, auto_ch)
+        .run_member_turn_with_failover(&app_c, &group_id, member, &message_id, &raw_content, None, 0, auto_ch, None)
         .await;
     });
     Ok(snap)
@@ -4015,6 +4079,7 @@ impl AppManager {
     group_id: &str,
     raw_content: &str,
     jobs: Vec<(EligibleMember, String, Option<String>, String)>,
+    workflow_override: Option<String>,
   ) {
     let draft_job = &jobs[0];
     let draft_instr = build_review_stage_instruction("draft", "", &draft_job.0.alias, &[]);
@@ -4028,6 +4093,7 @@ impl AppManager {
         Some(&draft_instr),
         0,
         draft_job.2.clone(),
+        workflow_override.clone(),
       )
       .await
     else {
@@ -4042,7 +4108,7 @@ impl AppManager {
     let mut critiques = Vec::new();
     for cj in crit_slice {
       if let Some((cm, cr)) = self
-        .run_member_turn_with_failover(app, group_id, cj.0.clone(), &cj.1, raw_content, Some(&crit_instr), 0, cj.2.clone())
+        .run_member_turn_with_failover(app, group_id, cj.0.clone(), &cj.1, raw_content, Some(&crit_instr), 0, cj.2.clone(), workflow_override.clone())
         .await
       {
         critiques.push((cm.alias, cr));
@@ -4052,7 +4118,7 @@ impl AppManager {
       if let Some(synth_job) = jobs.last() {
         let synth_instr = build_review_stage_instruction("synthesis", &draft_reply, &draft_m.alias, &critiques);
         let _ = self
-          .run_member_turn_with_failover(app, group_id, synth_job.0.clone(), &synth_job.1, raw_content, Some(&synth_instr), 0, synth_job.2.clone())
+          .run_member_turn_with_failover(app, group_id, synth_job.0.clone(), &synth_job.1, raw_content, Some(&synth_instr), 0, synth_job.2.clone(), workflow_override.clone())
           .await;
       }
     }
@@ -4069,9 +4135,10 @@ impl AppManager {
     stage_instr: Option<&str>,
     hop_depth: i32,
     auto_ch: Option<String>,
+    workflow_override: Option<String>,
   ) -> Option<(EligibleMember, String)> {
     if let Some(reply) = self
-      .run_single_member_turn(app, group_id, &member, msg_id, raw_content, stage_instr, hop_depth)
+      .run_single_member_turn(app, group_id, &member, msg_id, raw_content, stage_instr, hop_depth, workflow_override.clone())
       .await
     {
       let mut st = self.inner.lock().await;
@@ -4103,7 +4170,7 @@ impl AppManager {
     };
     self.persist_and_emit(app).await;
     if let Some(reply2) = self
-      .run_single_member_turn(app, group_id, &next_m, msg_id, raw_content, stage_instr, hop_depth)
+      .run_single_member_turn(app, group_id, &next_m, msg_id, raw_content, stage_instr, hop_depth, workflow_override.clone())
       .await
     {
       return Some((next_m, reply2));
@@ -4121,6 +4188,7 @@ impl AppManager {
     raw_content: &str,
     stage_instr: Option<&str>,
     hop_depth: i32,
+    workflow_override: Option<String>,
   ) -> Option<String> {
     let busy_key = member.key.key_id();
     {
@@ -4143,7 +4211,7 @@ impl AppManager {
     }
 
     let result = self
-      .execute_member_turn_inner(app, group_id, member, msg_id, raw_content, stage_instr, hop_depth)
+      .execute_member_turn_inner(app, group_id, member, msg_id, raw_content, stage_instr, hop_depth, workflow_override)
       .await;
 
     {
@@ -4171,10 +4239,14 @@ impl AppManager {
     raw_content: &str,
     stage_instr: Option<&str>,
     hop_depth: i32,
+    workflow_override: Option<String>,
   ) -> Option<String> {
     let (prompts, fp, sync_key, ext_agent, adapter_overrides) = {
       let st = self.inner.lock().await;
-      let g = st.store.group_chats.iter().find(|g| g.id == group_id)?.clone();
+      let mut g = st.store.group_chats.iter().find(|g| g.id == group_id)?.clone();
+      if let Some(mode) = &workflow_override {
+        g.workflow_mode = mode.clone();
+      }
       let eligible = Self::eligible_members_locked(&st, &g);
       let role = g.member_roles.iter().find(|r| r.member == member.key).map(|r| r.role.as_str()).unwrap_or("");
       let skills_fp = g.shared_skills.iter().filter(|s| s.enabled).map(|s| s.name.as_str()).collect::<Vec<_>>().join(",");
@@ -5179,6 +5251,15 @@ impl AppManager {
     if let Some(v) = arg.get("autoConnect").and_then(|v| v.as_bool()) {
       cfg.auto_connect = v;
     }
+    if let Some(v) = arg.get("reactionReceipts").and_then(|v| v.as_bool()) {
+      cfg.reaction_receipts = v;
+    }
+    if let Some(v) = arg.get("sensitiveApproval").and_then(|v| v.as_bool()) {
+      cfg.sensitive_approval = v;
+    }
+    if let Some(v) = arg.get("approverUserId").and_then(|v| v.as_str()) {
+      cfg.approver_user_id = v.trim().to_string();
+    }
     if let Some(arr) = arg.get("channelMappings").and_then(|v| v.as_array()) {
       let mut maps = Vec::new();
       for item in arr {
@@ -5587,7 +5668,7 @@ impl AppManager {
     requester_id: String,
     started_ms: i64,
     downloads_before: HashSet<String>,
-  ) {
+  ) -> bool {
     let (streaming, notify, threshold) = {
       let st = self.inner.lock().await;
       let c = &st.store.discord_bridge;
@@ -5607,7 +5688,7 @@ impl AppManager {
           .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
         {
           Some(m) => (m.status.clone(), m.content.clone(), m.error.clone()),
-          None => return,
+          None => return false,
         }
       };
       let content = strip_ui_chrome(&raw_content);
@@ -5690,7 +5771,7 @@ impl AppManager {
         .await;
       }
       let _ = app;
-      return;
+      return status == "done";
     }
   }
 
@@ -5723,6 +5804,11 @@ impl AppManager {
       .get("username")
       .and_then(|u| u.as_str())
       .unwrap_or("Discord user")
+      .to_string();
+    let discord_message_id = data
+      .get("id")
+      .and_then(|i| i.as_str())
+      .unwrap_or_default()
       .to_string();
 
     let (cfg_channel, mappings, group) = {
@@ -5860,7 +5946,8 @@ impl AppManager {
         .replace(&format!("<@{main_uid}>"), "")
         .replace(&format!("<@!{main_uid}>"), "");
     }
-    let content = content.trim().to_string();
+    let mut content = content.trim().to_string();
+    let mut workflow_override: Option<String> = None;
 
     // Control commands.
     let find_member = |text: &str| -> Option<EligibleMember> {
@@ -5877,9 +5964,15 @@ impl AppManager {
         .max_by_key(|e| e.alias.len())
         .cloned()
     };
-    if let Some(cmd) = content.strip_prefix('!') {
+    let cmd_owned = if content.starts_with('!') || content.starts_with('/') {
+      Some(content[1..].to_string())
+    } else {
+      None
+    };
+    if let Some(cmd) = cmd_owned {
       let mut parts = cmd.splitn(2, char::is_whitespace);
-      let name = parts.next().unwrap_or("").to_lowercase();
+      let name_raw = parts.next().unwrap_or("").to_lowercase();
+      let name = name_raw.split('@').next().unwrap_or("").to_string();
       let rest = parts.next().unwrap_or("").trim().to_string();
       match name.as_str() {
         "daftar" | "members" | "list" => {
@@ -5971,10 +6064,25 @@ impl AppManager {
         "help" => {
           self.discord_send_plain(
             &channel_id,
-            "Commands: !daftar · !kuota · !syncroles · !stop @member · !baru @member\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
+            "Commands: !daftar · !kuota (/quota) · !syncroles · !stop @member · !baru @member\nModes: !parallel <topic> · !review <topic> · !a2a <topic> · !semua <message> (/ prefix works too)\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
           )
           .await;
           return;
+        }
+        "parallel" | "review" | "a2a" | "semua" => {
+          if rest.is_empty() {
+            self.discord_send_plain(&channel_id, &format!("Usage: !{name} <topic>")).await;
+            return;
+          }
+          workflow_override = Some(match name.as_str() {
+            "review" => "review".to_string(),
+            "a2a" => "a2a_relay".to_string(),
+            _ => "parallel".to_string(),
+          });
+          if name == "semua" {
+            mention_all = true;
+          }
+          content = rest.clone();
         }
         _ => {}
       }
@@ -6021,7 +6129,7 @@ impl AppManager {
     let target_members = if mention_all {
       Some(eligible.iter().map(|e| e.key.clone()).collect())
     } else if !targets.is_empty() {
-      Some(targets)
+      Some(targets.clone())
     } else if mapping.is_some() {
       Some(eligible.iter().map(|e| e.key.clone()).collect())
     } else {
@@ -6040,7 +6148,10 @@ impl AppManager {
     let authoritative = mention_all || !targets.is_empty() || mapping.is_some();
     // Split by exact markup positions in the raw Discord content.
     // Attachment note is appended to every assignment afterwards.
-    let pre_split = if authoritative && !markups.is_empty() {
+    let pre_split = if authoritative
+      && !markups.is_empty()
+      && workflow_override.is_none()
+    {
       split_mention_tasks_by_markup(&content_raw, &markups).map(|parts| {
         parts
           .into_iter()
@@ -6050,6 +6161,16 @@ impl AppManager {
     } else {
       None
     };
+    let reaction_receipts = {
+      let st = self.inner.lock().await;
+      st.store.discord_bridge.reaction_receipts
+    };
+    if reaction_receipts && !discord_message_id.is_empty() {
+      let (main_token, _, _) = self.discord_tokens().await;
+      if !main_token.is_empty() {
+        let _ = discord::add_reaction(&main_token, &channel_id, &discord_message_id, "⏳").await;
+      }
+    }
     match self
       .send_group_message_jobs(
         app,
@@ -6060,10 +6181,12 @@ impl AppManager {
         true, // split tasks by mention
         authoritative,
         pre_split,
+        workflow_override,
       )
       .await
     {
       Ok((_snap, jobs)) => {
+        let mut handles = Vec::new();
         for (member, msg_id) in jobs {
           let mgr = Arc::clone(self);
           let a = app.clone();
@@ -6071,16 +6194,970 @@ impl AppManager {
           let ch = channel_id.clone();
           let req = requester_id.clone();
           let dl = downloads_before.clone();
-          tokio::spawn(async move {
+          handles.push(tokio::spawn(async move {
             mgr.discord_watch_job(a, gid, member, msg_id, ch, req, started_ms, dl)
+              .await
+          }));
+        }
+        if reaction_receipts && !discord_message_id.is_empty() {
+          let mgr = Arc::clone(self);
+          let ch = channel_id.clone();
+          let mid = discord_message_id.clone();
+          tokio::spawn(async move {
+            let mut all_ok = true;
+            for h in handles {
+              match h.await {
+                Ok(true) => {}
+                _ => all_ok = false,
+              }
+            }
+            let (main_token, _, _) = mgr.discord_tokens().await;
+            if !main_token.is_empty() {
+              let _ = discord::remove_own_reaction(&main_token, &ch, &mid, "⏳").await;
+              let _ = discord::add_reaction(
+                &main_token,
+                &ch,
+                &mid,
+                if all_ok { "✅" } else { "❌" },
+              )
               .await;
+            }
           });
         }
       }
       Err(e) => {
+        if reaction_receipts && !discord_message_id.is_empty() {
+          let (main_token, _, _) = self.discord_tokens().await;
+          if !main_token.is_empty() {
+            let _ = discord::remove_own_reaction(&main_token, &channel_id, &discord_message_id, "⏳").await;
+            let _ = discord::add_reaction(&main_token, &channel_id, &discord_message_id, "❌").await;
+          }
+        }
         self.discord_send_plain(&channel_id, &format!("⚠️ {e}")).await;
       }
     }
+  }
+
+
+  // ---------------------------------------------------------- Telegram Bridge
+
+  pub async fn telegram_generation(&self) -> u64 {
+    self.telegram.lock().await.generation
+  }
+
+  pub async fn telegram_log(&self, app: &AppHandle, line: String) {
+    {
+      let mut st = self.inner.lock().await;
+      let ts = now_ms();
+      st.telegram_state.log.push(format!("[{ts}] {line}"));
+      let n = st.telegram_state.log.len();
+      if n > 120 {
+        st.telegram_state.log.drain(0..n - 120);
+      }
+    }
+    self.emit_snapshot(app).await;
+  }
+
+  pub async fn telegram_on_ready(&self, app: &AppHandle, bot_username: String) {
+    {
+      let mut st = self.inner.lock().await;
+      st.telegram_state.status = "connected".into();
+      st.telegram_state.bot_username = Some(bot_username.clone());
+      st.telegram_state.error = None;
+    }
+    self.telegram_log(app, format!("Telegram bot connected as @{bot_username}")).await;
+  }
+
+  async fn telegram_token(&self) -> (String, PathBuf) {
+    let st = self.inner.lock().await;
+    let dir = st.user_data_dir.clone();
+    let tok = discord::decrypt_token(&dir, &st.store.telegram_bridge.bot_token_enc)
+      .unwrap_or_default();
+    (tok, dir)
+  }
+
+  async fn telegram_update_config(&self, _app: &AppHandle, arg: &Value) -> Result<(), String> {
+    let mut st = self.inner.lock().await;
+    let dir = st.user_data_dir.clone();
+    let cfg = &mut st.store.telegram_bridge;
+    if let Some(tok) = arg.get("botToken").and_then(|v| v.as_str()) {
+      let tok = tok.trim();
+      if tok == "__CLEAR__" {
+        cfg.bot_token_enc.clear();
+      } else if !tok.is_empty() {
+        cfg.bot_token_enc = discord::encrypt_token(&dir, tok);
+      }
+    }
+    if let Some(v) = arg.get("chatId").and_then(|v| v.as_str()) {
+      cfg.chat_id = v.trim().to_string();
+    }
+    if let Some(v) = arg.get("groupId").and_then(|v| v.as_str()) {
+      cfg.group_id = v.trim().to_string();
+    }
+    if let Some(v) = arg.get("streaming").and_then(|v| v.as_bool()) {
+      cfg.streaming = v;
+    }
+    if let Some(v) = arg.get("notifyOnComplete").and_then(|v| v.as_bool()) {
+      cfg.notify_on_complete = v;
+    }
+    if let Some(v) = arg.get("notifyThresholdSecs").and_then(|v| v.as_i64()) {
+      cfg.notify_threshold_secs = v.clamp(0, 3600);
+    }
+    if let Some(v) = arg.get("autoConnect").and_then(|v| v.as_bool()) {
+      cfg.auto_connect = v;
+    }
+    Ok(())
+  }
+
+  async fn telegram_connect(self: &Arc<Self>, app: &AppHandle) -> Result<(), String> {
+    let enabled = {
+      let st = self.inner.lock().await;
+      st.store.plugins.iter().any(|p| p.id == "builtin-telegram-bridge" && p.enabled)
+    };
+    if !enabled {
+      return Err("Enable the Telegram Bridge plugin first".into());
+    }
+    let (token, _dir) = self.telegram_token().await;
+    if token.is_empty() {
+      return Err("No Telegram bot token configured".into());
+    }
+    let generation = {
+      let mut rt = self.telegram.lock().await;
+      rt.generation += 1;
+      if let Some(t) = rt.task.take() {
+        t.abort();
+      }
+      rt.generation
+    };
+    {
+      let mut st = self.inner.lock().await;
+      st.telegram_state = TelegramBridgeState {
+        status: "connecting".into(),
+        ..TelegramBridgeState::default()
+      };
+      st.store.telegram_bridge.auto_connect = true;
+      save_store_atomic(&st.store, &st.store_path);
+    }
+    self.emit_snapshot(app).await;
+    let task = tokio::spawn(telegram::poll_loop(
+      Arc::clone(self),
+      app.clone(),
+      token,
+      generation,
+    ));
+    self.telegram.lock().await.task = Some(task);
+    self.telegram_log(app, "Connecting to Telegram (long polling)…".into()).await;
+    Ok(())
+  }
+
+  async fn telegram_disconnect(&self, app: &AppHandle) {
+    {
+      let mut rt = self.telegram.lock().await;
+      rt.generation += 1;
+      if let Some(t) = rt.task.take() {
+        t.abort();
+      }
+    }
+    {
+      let mut st = self.inner.lock().await;
+      st.telegram_state.status = "disconnected".into();
+      st.telegram_state.bot_username = None;
+      st.store.telegram_bridge.auto_connect = false;
+      save_store_atomic(&st.store, &st.store_path);
+    }
+    self.telegram_log(app, "Disconnected.".into()).await;
+  }
+
+  fn telegram_group_locked(st: &InnerState) -> Option<GroupChatRecord> {
+    let gid = &st.store.telegram_bridge.group_id;
+    if !gid.is_empty() {
+      if let Some(g) = st.store.group_chats.iter().find(|g| &g.id == gid) {
+        return Some(g.clone());
+      }
+    }
+    if let Some(active) = &st.active_group_id {
+      if let Some(g) = st.store.group_chats.iter().find(|g| &g.id == active) {
+        return Some(g.clone());
+      }
+    }
+    st.store.group_chats.first().cloned()
+  }
+
+  async fn telegram_send_plain(&self, chat_id: &str, content: &str) {
+    let (token, _) = self.telegram_token().await;
+    if token.is_empty() {
+      return false;
+    }
+    for chunk in discord::chunk_text(content, 4000) {
+      let _ = telegram::send_message(&token, chat_id, &chunk).await;
+    }
+  }
+
+  async fn telegram_watch_job(
+    self: Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    member: EligibleMember,
+    msg_id: String,
+    chat_id: String,
+    started_ms: i64,
+    downloads_before: HashSet<String>,
+  ) -> bool {
+    let (streaming, notify, threshold) = {
+      let st = self.inner.lock().await;
+      let c = &st.store.telegram_bridge;
+      (c.streaming, c.notify_on_complete, c.notify_threshold_secs)
+    };
+    let (token, _) = self.telegram_token().await;
+    if token.is_empty() {
+      return;
+    }
+    let prefix = format!("@{}: ", member.alias);
+    let mut posted: Option<i64> = None;
+    let mut last_sent = String::new();
+    loop {
+      tokio::time::sleep(Duration::from_millis(2500)).await;
+      let (status, raw_content, error) = {
+        let st = self.inner.lock().await;
+        match st
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        {
+          Some(m) => (m.status.clone(), m.content.clone(), m.error.clone()),
+          None => return false,
+        }
+      };
+      let content = strip_ui_chrome(&raw_content);
+      let done = status == "done" || status == "error" || status == "needs_auth";
+      if !done {
+        if streaming && !content.trim().is_empty() && content != last_sent {
+          let preview: String = content.chars().take(3900).collect();
+          let text = format!("{prefix}{preview} ▌");
+          match posted {
+            None => {
+              if let Ok(mid) = telegram::send_message(&token, &chat_id, &text).await {
+                posted = Some(mid);
+                last_sent = content.clone();
+              }
+            }
+            Some(mid) => {
+              let _ = telegram::edit_message(&token, &chat_id, mid, &text).await;
+              last_sent = content.clone();
+            }
+          }
+        }
+        continue;
+      }
+      let final_text = if status == "done" {
+        if content.trim().is_empty() {
+          "(empty reply)".to_string()
+        } else {
+          content.clone()
+        }
+      } else {
+        format!("⚠️ {} failed: {}", member.alias, error.unwrap_or_else(|| status.clone()))
+      };
+      let chunks = discord::chunk_text(&final_text, 3950);
+      for (i, chunk) in chunks.iter().enumerate() {
+        let text = format!("{prefix}{chunk}");
+        if i == 0 {
+          if let Some(mid) = posted {
+            let _ = telegram::edit_message(&token, &chat_id, mid, &text).await;
+            continue;
+          }
+        }
+        let _ = telegram::send_message(&token, &chat_id, &text).await;
+      }
+      let new_files: Vec<PathBuf> = {
+        let st = self.inner.lock().await;
+        st.downloads
+          .iter()
+          .filter(|d| {
+            d.status == "done"
+              && !downloads_before.contains(&d.id)
+              && d.updated_at_ms >= started_ms - 5000
+          })
+          .map(|d| PathBuf::from(&d.path))
+          .filter(|p| p.exists())
+          .collect()
+      };
+      for f in new_files.iter().take(5) {
+        let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+        if size > 0 && size <= 50 * 1024 * 1024 {
+          let _ = telegram::send_document(
+            &token,
+            &chat_id,
+            f,
+            &format!("📎 output from {}", member.alias),
+          )
+          .await;
+        }
+      }
+      let elapsed = (now_ms() - started_ms) / 1000;
+      if notify && elapsed >= threshold {
+        self.telegram_send_plain(&chat_id, &format!("✅ {} finished ({elapsed}s)", member.alias))
+          .await;
+      }
+      let _ = app;
+      return status == "done";
+    }
+  }
+
+  pub async fn telegram_on_message(self: &Arc<Self>, app: &AppHandle, data: Value) {
+    let chat_id = data
+      .get("chat")
+      .and_then(|c| c.get("id"))
+      .and_then(|i| i.as_i64())
+      .map(|i| i.to_string())
+      .unwrap_or_default();
+    if chat_id.is_empty() {
+      return;
+    }
+    let from = data.get("from").cloned().unwrap_or(Value::Null);
+    if from.get("is_bot").and_then(|b| b.as_bool()).unwrap_or(false) {
+      return;
+    }
+    let requester_name = from
+      .get("first_name")
+      .and_then(|u| u.as_str())
+      .unwrap_or("Telegram user")
+      .to_string();
+    let telegram_message_id = data.get("message_id").and_then(|i| i.as_i64()).unwrap_or(0);
+    let text = data
+      .get("text")
+      .and_then(|t| t.as_str())
+      .or_else(|| data.get("caption").and_then(|t| t.as_str()))
+      .unwrap_or_default()
+      .trim()
+      .to_string();
+
+    let (cfg_chat, group) = {
+      let st = self.inner.lock().await;
+      if !st.store.plugins.iter().any(|p| p.id == "builtin-telegram-bridge" && p.enabled) {
+        return;
+      }
+      (st.store.telegram_bridge.chat_id.clone(), Self::telegram_group_locked(&st))
+    };
+    // Access control: only the configured chat ID is accepted.
+    if cfg_chat.is_empty() {
+      self.telegram_log(
+        app,
+        format!("Telegram message from {requester_name}, chat ID {chat_id} — set this Chat ID in Telegram Bridge Configure to accept it."),
+      )
+      .await;
+      if text.starts_with("/start") {
+        self.telegram_send_plain(
+          &chat_id,
+          &format!("Halo {requester_name}! Chat ID kamu: {chat_id}\nMasukkan ID ini di Muse Switcher → Extensions → Plugins → Telegram Bridge → Configure → Chat ID, lalu Save."),
+        )
+        .await;
+      }
+      return;
+    }
+    if chat_id != cfg_chat {
+      self.telegram_log(app, format!("Ignored Telegram message from unconfigured chat {chat_id}"))
+        .await;
+      return;
+    }
+    let Some(group) = group else {
+      self.telegram_send_plain(&chat_id, "No group chat exists in Muse Switcher yet.").await;
+      return;
+    };
+    let eligible = {
+      let st = self.inner.lock().await;
+      Self::eligible_members_locked(&st, &group)
+    };
+    if eligible.is_empty() {
+      self.telegram_send_plain(&chat_id, "No eligible Muse members in this group.").await;
+      return;
+    }
+
+    let mut dispatch_text = text.clone();
+    let mut workflow_override: Option<String> = None;
+    let mut force_all = false;
+    // Commands: !daftar / /daftar etc. (strip @botname suffix).
+    let cmd_text = text.trim_start_matches(['!', '/']).to_string();
+    let is_command = text.starts_with('!') || text.starts_with('/');
+    if is_command {
+      let mut parts = cmd_text.splitn(2, char::is_whitespace);
+      let name_raw = parts.next().unwrap_or("").to_lowercase();
+      let name = name_raw.split('@').next().unwrap_or("").to_string();
+      let rest = parts.next().unwrap_or("").trim().to_string();
+      let find_member = |t: &str| -> Option<EligibleMember> {
+        let parsed = parse_at_mentions(t, &eligible);
+        if let Some(k) = parsed.keys.first() {
+          if let Some(m) = eligible.iter().find(|e| &e.key == k) {
+            return Some(m.clone());
+          }
+        }
+        let lower = t.to_lowercase();
+        eligible
+          .iter()
+          .filter(|e| lower.contains(&e.alias.to_lowercase()))
+          .max_by_key(|e| e.alias.len())
+          .cloned()
+      };
+      match name.as_str() {
+        "start" | "help" => {
+          self.telegram_send_plain(
+            &chat_id,
+            "Commands: /daftar · /kuota (/quota) · /stop @member · /baru @member\nModes: /parallel <topik> · /review <topik> · /a2a <topik> · /semua <pesan>\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
+          )
+          .await;
+          return;
+        }
+        "daftar" | "members" | "list" => {
+          let lines: Vec<String> =
+            eligible.iter().map(|e| format!("• @{} ({})", e.alias, e.key.kind)).collect();
+          self.telegram_send_plain(&chat_id, &format!("Members in {}:\n{}", group.name, lines.join("\n")))
+            .await;
+          return;
+        }
+        "kuota" | "quota" => {
+          let lines = {
+            let st = self.inner.lock().await;
+            eligible
+              .iter()
+              .map(|e| {
+                if e.key.kind == "muse" {
+                  if let Some(acc) = st.store.accounts.iter().find(|a| a.id == e.key.id) {
+                    let q = acc
+                      .quota_text
+                      .clone()
+                      .filter(|s| !s.is_empty())
+                      .or_else(|| acc.quota_percent.map(|p| format!("{p}% remaining")))
+                      .unwrap_or_else(|| "quota unknown".into());
+                    return format!("• @{}: {}", e.alias, q);
+                  }
+                }
+                format!("• @{}: external agent", e.alias)
+              })
+              .collect::<Vec<_>>()
+          };
+          self.telegram_send_plain(&chat_id, &format!("Quota:\n{}", lines.join("\n"))).await;
+          return;
+        }
+        "stop" => {
+          if let Some(m) = find_member(&rest) {
+            self.inner.lock().await.discord_stop_members.insert(m.key.key_id());
+            self.telegram_send_plain(&chat_id, &format!("⏹ Stopping @{}…", m.alias)).await;
+          } else {
+            self.telegram_send_plain(&chat_id, "Usage: !stop @member").await;
+          }
+          return;
+        }
+        "baru" | "new" | "newchat" => {
+          if let Some(m) = find_member(&rest) {
+            if m.key.kind == "muse" {
+              if let Ok(label) = self.ensure_account_view(app, &m.key.id, false).await {
+                if let Some(wv) = app.get_webview(&label) {
+                  let _ = wv.navigate(Url::parse("https://muse.ai/").unwrap());
+                }
+              }
+              let mut st = self.inner.lock().await;
+              if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group.id) {
+                g.thread_bindings.remove(&m.key.key_id());
+              }
+              st.group_context_synced.retain(|k, _| !k.ends_with(&m.key.key_id()));
+            }
+            self.telegram_send_plain(&chat_id, &format!("🆕 New chat started for @{}", m.alias))
+              .await;
+          } else {
+            self.telegram_send_plain(&chat_id, "Usage: !baru @member").await;
+          }
+          return;
+        }
+        "parallel" | "review" | "a2a" | "semua" => {
+          if rest.is_empty() {
+            self.telegram_send_plain(&chat_id, &format!("Usage: /{name} <topik>")).await;
+            return;
+          }
+          workflow_override = Some(match name.as_str() {
+            "review" => "review".to_string(),
+            "a2a" => "a2a_relay".to_string(),
+            _ => "parallel".to_string(),
+          });
+          if name == "semua" {
+            force_all = true;
+          }
+          dispatch_text = rest.clone();
+        }
+        _ => {}
+      }
+    }
+
+    // Attachments: photo (largest) / document.
+    let mut attachment_note = String::new();
+    let (token, _) = self.telegram_token().await;
+    let mut file_refs: Vec<(String, String)> = Vec::new(); // (file_id, filename)
+    if let Some(photos) = data.get("photo").and_then(|p| p.as_array()) {
+      if let Some(best) = photos.last() {
+        if let Some(fid) = best.get("file_id").and_then(|f| f.as_str()) {
+          file_refs.push((fid.to_string(), "photo.jpg".into()));
+        }
+      }
+    }
+    if let Some(doc) = data.get("document") {
+      if let Some(fid) = doc.get("file_id").and_then(|f| f.as_str()) {
+        let fname = doc
+          .get("file_name")
+          .and_then(|f| f.as_str())
+          .unwrap_or("document")
+          .replace(['/', '\\'], "_");
+        file_refs.push((fid.to_string(), fname));
+      }
+    }
+    for (fid, fname) in file_refs.iter().take(5) {
+      if let Ok(fpath) = telegram::get_file_path(&token, fid).await {
+        let url = telegram::file_download_url(&token, &fpath);
+        let dir = {
+          let st = self.inner.lock().await;
+          st.user_data_dir.join("telegram-attachments")
+        };
+        let dest = dir.join(format!("{}-{}", now_ms(), fname));
+        let saved = discord::download_attachment(&url, &dest).await.ok();
+        // Never put the bot-token URL in the prompt.
+        attachment_note.push_str(&format!(
+          "\n[Telegram attachment: {fname}{}]",
+          saved.map(|p| format!(" saved to {}", p.display())).unwrap_or_default()
+        ));
+      }
+    }
+
+    let prompt = if dispatch_text.is_empty() && !attachment_note.is_empty() {
+      format!("Please look at the attached file(s).{attachment_note}")
+    } else {
+      format!("{dispatch_text}{attachment_note}")
+    };
+    if prompt.trim().is_empty() {
+      return;
+    }
+    let parsed = parse_at_mentions(&dispatch_text, &eligible);
+    let target_members = if parsed.mention_all || force_all {
+      Some(eligible.iter().map(|e| e.key.clone()).collect())
+    } else if !parsed.keys.is_empty() {
+      Some(parsed.keys.clone())
+    } else {
+      None
+    };
+    let authoritative = target_members.is_some();
+    let downloads_before: HashSet<String> = {
+      let st = self.inner.lock().await;
+      st.downloads.iter().map(|d| d.id.clone()).collect()
+    };
+    let started_ms = now_ms();
+    self.telegram_log(
+      app,
+      format!("Telegram message from {requester_name}: {}", prompt.chars().take(120).collect::<String>()),
+    )
+    .await;
+    if telegram_message_id != 0 && !token.is_empty() {
+      let _ = telegram::set_message_reaction(&token, &chat_id, telegram_message_id, "⏳").await;
+    }
+    match self
+      .send_group_message_jobs(app, group.id.clone(), prompt, target_members, None, true, authoritative, None, workflow_override)
+      .await
+    {
+      Ok((_snap, jobs)) => {
+        let mut handles = Vec::new();
+        for (member, msg_id) in jobs {
+          let mgr = Arc::clone(self);
+          let a = app.clone();
+          let gid = group.id.clone();
+          let ch = chat_id.clone();
+          let dl = downloads_before.clone();
+          handles.push(tokio::spawn(async move {
+            mgr.telegram_watch_job(a, gid, member, msg_id, ch, started_ms, dl).await
+          }));
+        }
+        if telegram_message_id != 0 {
+          let mgr = Arc::clone(self);
+          let ch = chat_id.clone();
+          tokio::spawn(async move {
+            let mut all_ok = true;
+            for h in handles {
+              match h.await {
+                Ok(true) => {}
+                _ => all_ok = false,
+              }
+            }
+            let (token, _) = mgr.telegram_token().await;
+            if !token.is_empty() {
+              let _ = telegram::set_message_reaction(
+                &token,
+                &ch,
+                telegram_message_id,
+                if all_ok { "✅" } else { "❌" },
+              )
+              .await;
+            }
+          });
+        }
+      }
+      Err(e) => {
+        if telegram_message_id != 0 && !token.is_empty() {
+          let _ = telegram::set_message_reaction(&token, &chat_id, telegram_message_id, "❌").await;
+        }
+        self.telegram_send_plain(&chat_id, &format!("⚠️ {e}")).await;
+      }
+    }
+  }
+
+  // ------------------------------------------------- Discord sensitive approval
+
+  /// Drain page-side sensitive approval queues and post Discord
+  /// Setuju/Tolak buttons. No-op until approver + channel + token set.
+  pub async fn drain_sensitive_approvals(self: &Arc<Self>, app: &AppHandle) {
+    let (enabled, approver, channel_id, tg_chat_id, tg_enabled) = {
+      let st = self.inner.lock().await;
+      (
+        st.store.discord_bridge.sensitive_approval
+          && st.store.plugins.iter().any(|p| p.id == "builtin-discord-bridge" && p.enabled),
+        st.store.discord_bridge.approver_user_id.clone(),
+        st.store.discord_bridge.channel_id.clone(),
+        st.store.telegram_bridge.chat_id.clone(),
+        st.store.plugins.iter().any(|p| p.id == "builtin-telegram-bridge" && p.enabled),
+      )
+    };
+    let (main_token, _, _) = self.discord_tokens().await;
+    let (tg_token, _) = self.telegram_token().await;
+    let discord_ready = enabled && !approver.is_empty() && !channel_id.is_empty() && !main_token.is_empty();
+    let telegram_ready = tg_enabled && !tg_chat_id.is_empty() && !tg_token.is_empty();
+    if !discord_ready && !telegram_ready {
+      return;
+    }
+    let targets: Vec<(String, String, String)> = {
+      let st = self.inner.lock().await;
+      st.warm_pool
+        .iter()
+        .filter(|(_, e)| e.ready)
+        .map(|(id, e)| {
+          let alias = st
+            .store
+            .accounts
+            .iter()
+            .find(|a| &a.id == id)
+            .map(|a| a.short_name())
+            .unwrap_or_else(|| id.clone());
+          (id.clone(), e.webview_label.clone(), alias)
+        })
+        .collect()
+    };
+    for (account_id, label, alias) in targets {
+      let Some(wv) = app.get_webview(&label) else { continue };
+      let js = "JSON.stringify((typeof window.__museSensitiveApprovalDrain === 'function') ? window.__museSensitiveApprovalDrain() : [])";
+      let Some(val) = Self::eval_json(&wv, js).await else { continue };
+      let items: Vec<Value> = match val.as_str() {
+        Some(raw) => serde_json::from_str(raw).unwrap_or_default(),
+        None => val.as_array().cloned().unwrap_or_default(),
+      };
+      for item in items {
+        let card_id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if card_id.is_empty() {
+          continue;
+        }
+        let category = item.get("category").and_then(|v| v.as_str()).unwrap_or("other").to_string();
+        let summary: String = item
+          .get("text")
+          .and_then(|v| v.as_str())
+          .unwrap_or_default()
+          .chars()
+          .filter(|c| !c.is_control() || *c == '\n')
+          .take(600)
+          .collect();
+        let approval_id = uuid::Uuid::new_v4().to_string();
+        let content = format!(
+          "🛑 **Persetujuan tindakan sensitif** ({category})\nAkun: @{alias}\n```\n{}\n```\n<@{approver}> tekan ✅ Setuju atau ❌ Tolak (kedaluwarsa 5 menit).",
+          summary.replace("```", "'''")
+        );
+        let discord_post = if discord_ready {
+          discord::send_approval_message(&main_token, &channel_id, &content, &approval_id).await
+        } else {
+          Err("discord approval not configured".into())
+        };
+        let tg_content = format!(
+          "🛑 Persetujuan tindakan sensitif ({category})\nAkun: @{alias}\n{}\nTekan ✅ Setuju atau ❌ Tolak (kedaluwarsa 5 menit).",
+          summary.chars().take(600).collect::<String>()
+        );
+        let telegram_post = if telegram_ready {
+          telegram::send_approval_message(&tg_token, &tg_chat_id, &tg_content, &approval_id).await
+        } else {
+          Err("telegram approval not configured".into())
+        };
+        let message_id = discord_post.unwrap_or_default();
+        let telegram_message_id = telegram_post.unwrap_or(0);
+        if message_id.is_empty() && telegram_message_id == 0 {
+          self.discord_log(app, "Approval message failed on Discord and Telegram".into()).await;
+          continue;
+        }
+        {
+          let mut st = self.inner.lock().await;
+          st.pending_approvals.insert(
+            approval_id.clone(),
+            PendingApproval {
+              account_id: account_id.clone(),
+              card_id: card_id.clone(),
+              category: category.clone(),
+              summary: summary.clone(),
+              channel_id: channel_id.clone(),
+              message_id: message_id.clone(),
+              telegram_chat_id: tg_chat_id.clone(),
+              telegram_message_id,
+              created_ms: now_ms(),
+            },
+          );
+        }
+        self.discord_log(app, format!("Sensitive approval requested ({category}) for @{alias}"))
+          .await;
+        // Timeout: auto-reject after 5 minutes.
+        let mgr = Arc::clone(self);
+        let a = app.clone();
+        tokio::spawn(async move {
+          tokio::time::sleep(Duration::from_secs(300)).await;
+          let pending = {
+            let mut st = mgr.inner.lock().await;
+            st.pending_approvals.remove(&approval_id)
+          };
+          if let Some(p) = pending {
+            mgr.decide_sensitive_approval(&a, &p, false, "timeout").await;
+          }
+        });
+      }
+    }
+  }
+
+  async fn decide_sensitive_approval(
+    &self,
+    app: &AppHandle,
+    p: &PendingApproval,
+    approve: bool,
+    decided_by: &str,
+  ) {
+    // Click approve/reject in the account webview.
+    let label = {
+      let st = self.inner.lock().await;
+      st.warm_pool.get(&p.account_id).map(|e| e.webview_label.clone())
+    };
+    let mut clicked = false;
+    if let Some(label) = label {
+      if let Some(wv) = app.get_webview(&label) {
+        let js = format!(
+          "JSON.stringify((typeof window.__museSensitiveApprovalDecide === 'function') ? !!window.__museSensitiveApprovalDecide({}, {}) : false)",
+          serde_json::to_string(&p.card_id).unwrap_or_else(|_| "\"\"".into()),
+          if approve { "true" } else { "false" }
+        );
+        if let Some(v) = Self::eval_json(&wv, &js).await {
+          clicked = v.as_bool().unwrap_or(false)
+            || v.as_str().map(|s| s == "true").unwrap_or(false);
+        }
+      }
+    }
+    let verdict = if approve { "✅ Disetujui" } else { "❌ Ditolak" };
+    let (main_token, _, _) = self.discord_tokens().await;
+    if !main_token.is_empty() && !p.message_id.is_empty() {
+      let content = format!(
+        "🛑 **Persetujuan tindakan sensitif** ({})\n```\n{}\n```\n{verdict} oleh {decided_by}{}",
+        p.category,
+        p.summary.replace("```", "'''").chars().take(600).collect::<String>(),
+        if clicked { "" } else { " (kartu tidak ditemukan lagi di aplikasi)" }
+      );
+      let _ = discord::edit_message_components(&main_token, &p.channel_id, &p.message_id, &content)
+        .await;
+    }
+    if p.telegram_message_id != 0 && !p.telegram_chat_id.is_empty() {
+      let (tg_token, _) = self.telegram_token().await;
+      if !tg_token.is_empty() {
+        let content = format!(
+          "🛑 Persetujuan tindakan sensitif ({})\n{}\n{verdict} oleh {decided_by}{}",
+          p.category,
+          p.summary.chars().take(600).collect::<String>(),
+          if clicked { "" } else { " (kartu tidak ditemukan lagi di aplikasi)" }
+        );
+        let _ = telegram::edit_message_remove_keyboard(
+          &tg_token,
+          &p.telegram_chat_id,
+          p.telegram_message_id,
+          &content,
+        )
+        .await;
+      }
+    }
+    {
+      let mut st = self.inner.lock().await;
+      let alias = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == p.account_id)
+        .map(|a| a.short_name())
+        .unwrap_or_else(|| p.account_id.clone());
+      st.store.auto_approve_log.push(AutoApproveLogEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        account_id: p.account_id.clone(),
+        alias,
+        at_ms: now_ms(),
+        label: format!("Discord approval {}: {}", if approve { "approved" } else { "rejected" }, p.category),
+        mode: Some("discord-approval".into()),
+      });
+      let len = st.store.auto_approve_log.len();
+      if len > 100 {
+        st.store.auto_approve_log.drain(0..len - 100);
+      }
+      save_store_atomic(&st.store, &st.store_path);
+    }
+    self.discord_log(
+      app,
+      format!("Sensitive approval {} ({}) by {decided_by}, clicked={clicked}", if approve { "approved" } else { "rejected" }, p.category),
+    )
+    .await;
+  }
+
+  pub async fn discord_on_interaction(self: &Arc<Self>, app: &AppHandle, data: Value) {
+    let custom_id = data
+      .get("data")
+      .and_then(|d| d.get("custom_id"))
+      .and_then(|c| c.as_str())
+      .unwrap_or_default()
+      .to_string();
+    let (approve, approval_id) = if let Some(id) = custom_id.strip_prefix("muse-approve:") {
+      (true, id.to_string())
+    } else if let Some(id) = custom_id.strip_prefix("muse-reject:") {
+      (false, id.to_string())
+    } else {
+      return;
+    };
+    let interaction_id = data.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string();
+    let interaction_token =
+      data.get("token").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let user = data
+      .get("member")
+      .and_then(|m| m.get("user"))
+      .or_else(|| data.get("user"))
+      .cloned()
+      .unwrap_or(Value::Null);
+    let user_id = user.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string();
+    let username = user.get("username").and_then(|u| u.as_str()).unwrap_or("?").to_string();
+    let (main_token, _, _) = self.discord_tokens().await;
+    let approver = {
+      let st = self.inner.lock().await;
+      st.store.discord_bridge.approver_user_id.clone()
+    };
+    // Respond fast (Discord ~3s limit), ephemeral.
+    if approver.is_empty() || user_id != approver {
+      if !main_token.is_empty() {
+        let _ = discord::interaction_respond(
+          &main_token,
+          &interaction_id,
+          &interaction_token,
+          "⛔ Hanya approver yang terdaftar yang bisa memutuskan.",
+          true,
+        )
+        .await;
+      }
+      self.discord_log(app, format!("Approval button pressed by non-approver {username} ({user_id}); ignored"))
+        .await;
+      return;
+    }
+    let pending = {
+      let mut st = self.inner.lock().await;
+      st.pending_approvals.remove(&approval_id)
+    };
+    let Some(p) = pending else {
+      if !main_token.is_empty() {
+        let _ = discord::interaction_respond(
+          &main_token,
+          &interaction_id,
+          &interaction_token,
+          "Persetujuan ini sudah diproses atau kedaluwarsa.",
+          true,
+        )
+        .await;
+      }
+      return;
+    };
+    if !main_token.is_empty() {
+      let _ = discord::interaction_respond(
+        &main_token,
+        &interaction_id,
+        &interaction_token,
+        if approve { "✅ Disetujui, menjalankan…" } else { "❌ Ditolak." },
+        true,
+      )
+      .await;
+    }
+    self.decide_sensitive_approval(app, &p, approve, &format!("<@{user_id}>")).await;
+  }
+
+
+  pub async fn telegram_on_callback(self: &Arc<Self>, app: &AppHandle, data: Value) {
+    let callback_id = data.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string();
+    let callback_data = data.get("data").and_then(|d| d.as_str()).unwrap_or_default().to_string();
+    let (approve, approval_id) = if let Some(id) = callback_data.strip_prefix("muse-approve:") {
+      (true, id.to_string())
+    } else if let Some(id) = callback_data.strip_prefix("muse-reject:") {
+      (false, id.to_string())
+    } else {
+      return;
+    };
+    let from = data.get("from").cloned().unwrap_or(Value::Null);
+    let from_id = from.get("id").and_then(|i| i.as_i64()).map(|i| i.to_string()).unwrap_or_default();
+    let chat_id = data
+      .get("message")
+      .and_then(|m| m.get("chat"))
+      .and_then(|c| c.get("id"))
+      .and_then(|i| i.as_i64())
+      .map(|i| i.to_string())
+      .unwrap_or_default();
+    let cfg_chat = {
+      let st = self.inner.lock().await;
+      st.store.telegram_bridge.chat_id.clone()
+    };
+    let (tg_token, _) = self.telegram_token().await;
+    // Approver = configured chat/user id. In a private chat from_id ==
+    // chat_id == configured id; group chats require from_id to match
+    // the configured id (set Chat ID to your user id to approve there,
+    // but then group messages are not accepted — private chat is the
+    // supported approval surface).
+    if cfg_chat.is_empty() || from_id != cfg_chat {
+      if !tg_token.is_empty() {
+        let _ = telegram::answer_callback_query(
+          &tg_token,
+          &callback_id,
+          "⛔ Hanya approver yang terdaftar yang bisa memutuskan.",
+        )
+        .await;
+      }
+      self.telegram_log(app, format!("Approval button pressed by non-approver {from_id} in chat {chat_id}; ignored"))
+        .await;
+      return;
+    }
+    let pending = {
+      let mut st = self.inner.lock().await;
+      st.pending_approvals.remove(&approval_id)
+    };
+    let Some(p) = pending else {
+      if !tg_token.is_empty() {
+        let _ = telegram::answer_callback_query(
+          &tg_token,
+          &callback_id,
+          "Persetujuan ini sudah diproses atau kedaluwarsa.",
+        )
+        .await;
+      }
+      return;
+    };
+    if !tg_token.is_empty() {
+      let _ = telegram::answer_callback_query(
+        &tg_token,
+        &callback_id,
+        if approve { "✅ Disetujui, menjalankan…" } else { "❌ Ditolak." },
+      )
+      .await;
+    }
+    self.decide_sensitive_approval(app, &p, approve, &format!("Telegram {from_id}")).await;
   }
 
 }

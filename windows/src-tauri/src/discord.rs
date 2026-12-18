@@ -188,6 +188,149 @@ pub async fn edit_bot_message(
   Ok(())
 }
 
+/// Percent-encode a string for use as a single URL path segment.
+/// Keeps RFC 3986 unreserved characters; every other UTF-8 byte
+/// becomes `%XX` (uppercase hex). Needed for emoji in reaction
+/// routes, e.g. ⏳ -> `%E2%8F%B3`, ✅ -> `%E2%9C%85`,
+/// ❌ -> `%E2%9D%8C`.
+fn percent_encode_segment(s: &str) -> String {
+  let mut out = String::with_capacity(s.len());
+  for b in s.bytes() {
+    match b {
+      b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+        out.push(b as char);
+      }
+      _ => {
+        out.push_str(&format!("%{b:02X}"));
+      }
+    }
+  }
+  out
+}
+
+/// Add the bot's own reaction to a message. `emoji` is the raw
+/// unicode emoji (e.g. "⏳"); it is percent-encoded here.
+pub async fn add_reaction(
+  token: &str,
+  channel_id: &str,
+  message_id: &str,
+  emoji: &str,
+) -> Result<(), String> {
+  rest_json(
+    token,
+    reqwest::Method::PUT,
+    &format!(
+      "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+      percent_encode_segment(emoji)
+    ),
+    None,
+  )
+  .await?;
+  Ok(())
+}
+
+/// Remove the bot's own reaction from a message.
+pub async fn remove_own_reaction(
+  token: &str,
+  channel_id: &str,
+  message_id: &str,
+  emoji: &str,
+) -> Result<(), String> {
+  rest_json(
+    token,
+    reqwest::Method::DELETE,
+    &format!(
+      "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+      percent_encode_segment(emoji)
+    ),
+    None,
+  )
+  .await?;
+  Ok(())
+}
+
+/// Post a message with ✅ Setuju / ❌ Tolak approval buttons.
+/// The button `custom_id`s are `muse-approve:{approval_id}` and
+/// `muse-reject:{approval_id}`; clicks arrive as INTERACTION_CREATE
+/// gateway events. Returns the new message id.
+pub async fn send_approval_message(
+  token: &str,
+  channel_id: &str,
+  content: &str,
+  approval_id: &str,
+) -> Result<String, String> {
+  let v = rest_json(
+    token,
+    reqwest::Method::POST,
+    &format!("/channels/{channel_id}/messages"),
+    Some(json!({
+      "content": content,
+      "components": [{
+        "type": 1,
+        "components": [
+          {
+            "type": 2,
+            "style": 3,
+            "label": "✅ Setuju",
+            "custom_id": format!("muse-approve:{approval_id}")
+          },
+          {
+            "type": 2,
+            "style": 4,
+            "label": "❌ Tolak",
+            "custom_id": format!("muse-reject:{approval_id}")
+          }
+        ]
+      }]
+    })),
+  )
+  .await?;
+  Ok(v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string())
+}
+
+/// Edit a message's content and strip its components (buttons),
+/// e.g. after an approval decision so it can't be clicked again.
+pub async fn edit_message_components(
+  token: &str,
+  channel_id: &str,
+  message_id: &str,
+  content: &str,
+) -> Result<(), String> {
+  rest_json(
+    token,
+    reqwest::Method::PATCH,
+    &format!("/channels/{channel_id}/messages/{message_id}"),
+    Some(json!({ "content": content, "components": [] })),
+  )
+  .await?;
+  Ok(())
+}
+
+/// Respond to a component interaction (button click) with a
+/// message (callback type 4). `ephemeral` sets flag 64 so only
+/// the clicking user sees it. Must be sent within ~3s of the
+/// INTERACTION_CREATE event or Discord shows "interaction failed".
+pub async fn interaction_respond(
+  token: &str,
+  interaction_id: &str,
+  interaction_token: &str,
+  content: &str,
+  ephemeral: bool,
+) -> Result<(), String> {
+  let mut data = json!({ "content": content });
+  if ephemeral {
+    data["flags"] = json!(64);
+  }
+  rest_json(
+    token,
+    reqwest::Method::POST,
+    &format!("/interactions/{interaction_id}/{interaction_token}/callback"),
+    Some(json!({ "type": 4, "data": data })),
+  )
+  .await?;
+  Ok(())
+}
+
 pub async fn ensure_webhook(
   token: &str,
   channel_id: &str,
@@ -598,6 +741,18 @@ async fn gateway_session(
             tokio::spawn(async move {
               m.discord_on_message(&a, k, data).await;
             });
+          }
+          "INTERACTION_CREATE" => {
+            // Button clicks (approval Setuju/Tolak) are posted by
+            // the main bot, so only its gateway handles them.
+            // Interactions are delivered regardless of intents.
+            if *kind == GatewayKind::Main {
+              let m = Arc::clone(mgr);
+              let a = app.clone();
+              tokio::spawn(async move {
+                m.discord_on_interaction(&a, data).await;
+              });
+            }
           }
           _ => {}
         }

@@ -647,6 +647,17 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         // every 2 minutes when nothing is waiting on it, because a
         // hidden webview's live updates can be throttled and a new
         // task then never renders on it at all.
+        // Discord sensitive-action approval (opt-in, native code sets
+        // window.__museDiscordApproval = true for this account): a
+        // sensitive card (see sensitiveCategoryOf) is never
+        // auto-clicked, not even in Full mode; instead it is queued
+        // in __museSensitiveApprovalQueue for a native/Discord
+        // decision via __museSensitiveApprovalDrain /
+        // __museSensitiveApprovalDecide. Detection (and Review-bar
+        // surfacing, same bounds as above) runs even when
+        // auto-approve is off; the Approvals-panel opener, root
+        // return and background reload still require auto-approve
+        // on. With the flag falsy, all behaviour above is unchanged.
         const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|等待确认|待确认|待批准|是否(?:允许|批准|授权|同意|继续)|要允许|你的助手想要|助手想要|访问网站|打开网站|访问该网站|允许访问|浏览网页|approve|approval|authorize|permission|needs review|pending approval|wants to|would like to|needs approval|waiting for (?:your )?(?:approval|confirmation)|confirm|allow\s+.{0,32}\bto\b|access\s+(?:this\s+)?(?:website|site|url|page)|visit\s+(?:this\s+)?(?:website|site|url)/i;
         // Clickable labels: one-time allow/approve ONLY, exact match.
         const SINGLE_APPROVE_BTN_RE = /^(?:allow|allow once|allow this time|approve|approve once|允许|允许一次|仅允许一次|本次允许|批准)$/i;
@@ -707,6 +718,17 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         // card (email / DM / WhatsApp / Telegram / "message to ...").
         // Posting content to a platform is not in here and passes.
         const SEND_TO_PEOPLE_RE = /发送邮件|发送消息|\bsend (?:an? )?(?:email|message|sms|text message)\b|\bemail to\b|\bmessage to\b|\bdirect message\b|\bwhatsapp\b|\btelegram\b/i;
+        // Settings-change wording (Discord sensitive approval; the
+        // security-settings / change-email / password cases are
+        // already in HARD_DANGER_RE above).
+        const SETTINGS_CHANGE_RE = /更改设置|修改设置|变更设置|设置更改|更改[^，。！？]{0,12}设置|修改[^，。！？]{0,12}设置|\b(?:change|update|modify|edit|alter|adjust)(?:\s+\w+){0,3}\s+(?:settings?|preferences?|configuration|config)\b|\bsettings?\s+(?:change|update|modification)\b|\bprivacy settings\b/i;
+        // Category subsets of HARD_DANGER_RE, for the Discord queue.
+        const PAYMENT_CATEGORY_RE = /支付|付款|购买|订阅|充值|转账|\bpayment\b|\bpay now\b|\bpurchase\b|\bbuy\b|\bcheckout\b|\bbilling\b|\bsubscribe\b|\bsubscription\b|\bcharge\b|\bbank\b|credit card|debit card|send money|transfer money|[$€£¥]|\bRp\.?\s?\d|\b\d+(?:\.\d+)?\s?(?:usd|eur|idr)\b/i;
+        const CREDENTIAL_CATEGORY_RE = /密码|更改邮箱|\bpassword\b|\bpasscode\b|\bcredential|\bapi[ _-]?key\b|\bsecret\b|\baccess token\b|\btwo-factor\b|\b2fa\b|security settings|change (?:your )?email/i;
+        // Actual-delete wording on an archive card (a remove/移除
+        // mention is the hide mechanism itself, not a veto).
+        const ARCHIVE_DELETE_RE = /删除|清空|\bdelete[ds]?\b|\berase[ds]?\b|\bwipe[ds]?\b|\bpurge[ds]?\b|\bdestroy(?:s|ed)?\b|\btrash(?:es|ed)?\b/i;
+        const SHARE_WITH_RE = /\bshare\b[^.\n]{0,40}\bwith\b|分享给/i;
         // Publish-context, judged on the card head (title + tool name)
         // only, so a description merely mentioning a post cannot turn
         // an unrelated delete card into a "publish" card.
@@ -714,6 +736,15 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         const autoApproveMode = () => (window.__museAutoApproveMode === 'full' ? 'full'
           : window.__museAutoApproveMode === 'filtered' ? 'filtered'
           : window.__museAutoApprove === true ? 'filtered' : 'off');
+        const discordApproval = () => window.__museDiscordApproval === true;
+        // User-configured extra danger keywords (both modes, and
+        // sensitive for Discord approval regardless of mode).
+        const extraDangerHit = (txt) => {
+          const extra = window.__museAutoApproveExtraDanger || '';
+          if (!extra || typeof txt !== 'string') return false;
+          return extra.split(/[,，\n]+/).map((w) => w.trim()).filter(Boolean)
+            .some((w) => txt.toLowerCase().includes(w.toLowerCase()));
+        };
         // Card head = first line + the "Allow ...?" title line + the
         // tool-name line(s) + heading/title elements. Underscores are
         // normalised so tool names read as words (media_uploads_* ->
@@ -735,9 +766,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           return parts.join('\n').replace(/_/g, ' ');
         };
         const isDanger = (box, txt, kind) => {
-          const extra = window.__museAutoApproveExtraDanger || '';
-          if (extra && extra.split(/[,，\n]+/).map((w) => w.trim()).filter(Boolean)
-            .some((w) => txt.toLowerCase().includes(w.toLowerCase()))) return true;
+          if (extraDangerHit(txt)) return true;
           if (autoApproveMode() === 'full') return false;
           const norm = txt.replace(/_/g, ' ');
           if (HARD_DANGER_RE.test(norm)) return true;
@@ -748,9 +777,9 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             // itself, not a veto. Any actual delete wording anywhere on
             // the card still blocks Filtered: pure-delete stays manual,
             // and an archive card that also deletes is not auto-clicked.
-            if (/删除|清空|\bdelete[ds]?\b|\berase[ds]?\b|\bwipe[ds]?\b|\bpurge[ds]?\b|\bdestroy(?:s|ed)?\b|\btrash(?:es|ed)?\b/i.test(norm)) return true;
+            if (ARCHIVE_DELETE_RE.test(norm)) return true;
             if (SEND_TO_PEOPLE_RE.test(norm)) return true;
-            if (/\bshare\b[^.\n]{0,40}\bwith\b/i.test(norm) || /分享给/.test(norm)) return true;
+            if (SHARE_WITH_RE.test(norm)) return true;
             return false;
           }
           const head = headOf(box, txt);
@@ -758,8 +787,29 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           const publishCtx = PUBLISH_RE.test(head);
           if (!publishCtx && DELETE_RE.test(norm)) return true;
           if (SEND_TO_PEOPLE_RE.test(norm)) return true;
-          if (!publishCtx && (/\bshare\b[^.\n]{0,40}\bwith\b/i.test(norm) || /分享给/.test(norm))) return true;
+          if (!publishCtx && SHARE_WITH_RE.test(norm)) return true;
           return false;
+        };
+        // Sensitive for Discord approval: the isDanger rules WITHOUT
+        // the Full-mode bypass, plus settings-change wording.
+        // Returns the queue category, or null when not sensitive.
+        // The publish/archive carve-outs are kept, so a publish card
+        // whose description merely mentions cleanup, and an archive
+        // card that only removes from profile, stay auto-approvable
+        // and are not queued.
+        const sensitiveCategoryOf = (box, txt, kind) => {
+          const norm = txt.replace(/_/g, ' ');
+          const head = headOf(box, txt);
+          const publishCtx = PUBLISH_RE.test(head);
+          if (kind === 'archive' ? ARCHIVE_DELETE_RE.test(norm)
+            : (DELETE_RE.test(head) || (!publishCtx && DELETE_RE.test(norm)))) return 'delete';
+          if (CREDENTIAL_CATEGORY_RE.test(norm)) return 'credential';
+          if (PAYMENT_CATEGORY_RE.test(norm)) return 'payment';
+          if (SEND_TO_PEOPLE_RE.test(norm)
+            || ((kind === 'archive' || !publishCtx) && SHARE_WITH_RE.test(norm))) return 'send';
+          if (SETTINGS_CHANGE_RE.test(norm)) return 'settings';
+          if (HARD_DANGER_RE.test(norm) || extraDangerHit(txt)) return 'other';
+          return null;
         };
         const isNotHidden = (el) => {
           if (!el || !el.isConnected || el.hidden || el.getAttribute?.('aria-hidden') === 'true') return false;
@@ -800,6 +850,12 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           return location.protocol === 'https:' && window === window.top
             && (host === 'muse.ai' || host.endsWith('.muse.ai'));
         };
+        // Card kind from its buttons: publish/archive action, or an
+        // Allow/Approve card whose request is archiving (same danger
+        // rules as an Archive-labelled card), else a plain single.
+        const kindOf = (txt, btns) => (btns.some((b) => PUBLISH_BTN_RE.test(getLbl(b))) ? 'publish'
+          : btns.some((b) => ARCHIVE_BTN_RE.test(getLbl(b))) ? 'archive'
+          : (ARCHIVE_LABEL_CTX_RE.test(txt) && /\ballow\s+.{0,40}?\bto\s+archive\b/i.test(txt) ? 'archive' : 'single'));
         // One approval scope -> the single vetted button, or null.
         const vetApprovalScope = (box, maxText) => {
           const txt = (box.innerText || box.textContent || '').trim();
@@ -817,10 +873,11 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           // publish action XOR one archive action; two affirmatives
           // are ambiguous and stay manual.
           if (singles.length + publishBtns.length + archiveBtns.length !== 1) return null;
-          // An Allow/Approve card whose request is archiving gets the
-          // same Filtered danger rules as an Archive-labelled card.
-          const kind = publishBtns.length === 1 ? 'publish' : archiveBtns.length === 1 ? 'archive'
-            : (ARCHIVE_LABEL_CTX_RE.test(txt) && /\ballow\s+.{0,40}?\bto\s+archive\b/i.test(txt) ? 'archive' : 'single');
+          const kind = kindOf(txt, btns);
+          // Discord approval on: a sensitive card is decided there,
+          // never auto-clicked — not even in Full mode. The scan
+          // queues it (queueSensitiveCards) instead.
+          if (discordApproval() && sensitiveCategoryOf(box, txt, kind)) return null;
           if (isDanger(box, txt, kind)) return null;
           if (publishBtns.length === 1) {
             if (!PUBLISH_PROMPT_RE.test(txt) || !publishCtxOf(txt, btns)) return null;
@@ -990,6 +1047,174 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           }
           return null;
         };
+        // Discord sensitive-action approval queue. Native code sets
+        // window.__museDiscordApproval = true, drains
+        // __museSensitiveApprovalQueue via
+        // __museSensitiveApprovalDrain(), and answers with
+        // __museSensitiveApprovalDecide(id, approve) (or
+        // __museSensitiveApprovalTimeout(id) to suppress requeue
+        // for 5 minutes without clicking anything).
+        if (!Array.isArray(window.__museSensitiveApprovalQueue)) window.__museSensitiveApprovalQueue = [];
+        const sensitiveDecidedAt = new Map();
+        const SENSITIVE_SUPPRESS_MS = 300000;
+        const pruneSensitiveDecided = (now) => {
+          sensitiveDecidedAt.forEach((at, id) => {
+            if (now - at >= SENSITIVE_SUPPRESS_MS) sensitiveDecidedAt.delete(id);
+          });
+        };
+        // The one affirmative a Discord "approve" may click: exactly
+        // one SINGLE/PUBLISH/ARCHIVE label, or (only when there is
+        // none of those) exactly one broader APPROVE label.
+        // "Always allow" is never clicked; ambiguity clicks nothing.
+        const affirmativeBtnOf = (btns) => {
+          const primary = btns.filter((b) => SINGLE_APPROVE_BTN_RE.test(getLbl(b))
+            || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b)));
+          if (primary.length === 1) return primary[0];
+          if (primary.length > 1) return null;
+          const fallback = btns.filter((b) => APPROVE_BTN_RE.test(getLbl(b))
+            && !/always|始终|总是/i.test(getLbl(b)));
+          return fallback.length === 1 ? fallback[0] : null;
+        };
+        // One scope -> an approval card {box, txt, btns, id,
+        // category}, or null. Shape mirrors manualApprovalFingerprint
+        // (reject pair, approval prompt, no composer fields, bounded
+        // text/buttons) but also admits "Always allow"-only and
+        // broader APPROVE labels, since a human decides these.
+        // category is null for a non-sensitive card.
+        const approvalCardOf = (box, maxText) => {
+          const txt = (box.innerText || box.textContent || '').trim();
+          if (!txt || txt.length > maxText) return null;
+          if (box.querySelector('textarea, [contenteditable="true"]')) return null;
+          const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isClickable);
+          if (btns.length < 2 || btns.length > 8) return null;
+          if (!btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) return null;
+          if (!btns.some((b) => APPROVE_BTN_RE.test(getLbl(b))
+            || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b)))) return null;
+          if (!PROMPT_RE.test(txt) && !REVIEW_BAR_RE.test(txt)
+            && !(btns.some((b) => PUBLISH_BTN_RE.test(getLbl(b))) && PUBLISH_PROMPT_RE.test(txt))
+            && !(btns.some((b) => ARCHIVE_BTN_RE.test(getLbl(b))) && ARCHIVE_PROMPT_RE.test(txt))) return null;
+          return {
+            box, txt, btns,
+            id: fingerprintOf(txt),
+            category: sensitiveCategoryOf(box, txt, kindOf(txt, btns)),
+          };
+        };
+        // All approval cards currently showing: dialog/approval
+        // scopes (as in findApprovalTarget) plus inline cards found
+        // by walking up from an affirmative button (as in
+        // manualApprovalFingerprint). The smallest scope wins, so a
+        // card inside a sheet/panel is queued once, with its own
+        // text only.
+        const collectApprovalCards = () => {
+          if (!isMusePage()) return [];
+          const found = [];
+          const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, aside, [role="complementary"], [class*="permission" i], [class*="approval" i], [class*="confirm" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
+          for (const box of scopes) {
+            if (!isNotHidden(box)) continue;
+            const r = box.getBoundingClientRect();
+            if (hasLayout() && (r.width < 120 || r.height < 40)) continue;
+            const card = approvalCardOf(box, 2500);
+            if (card) found.push(card);
+          }
+          const affirmatives = Array.from(document.querySelectorAll('button, [role="button"]'))
+            .filter((b) => isClickable(b)
+              && (APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))));
+          for (const btn of affirmatives) {
+            let parent = btn.parentElement;
+            for (let depth = 0; depth < 6 && parent && parent !== document.body; depth++) {
+              const txt = (parent.innerText || parent.textContent || '').trim();
+              if (txt.length > 2500) break;
+              const card = approvalCardOf(parent, 2500);
+              if (card && card.btns.includes(btn)) { found.push(card); break; }
+              parent = parent.parentElement;
+            }
+          }
+          found.sort((a, b) => a.txt.length - b.txt.length);
+          const cards = [];
+          for (const card of found) {
+            if (cards.some((c) => c.id === card.id
+              || c.box.contains(card.box) || card.box.contains(c.box))) continue;
+            cards.push(card);
+          }
+          return cards;
+        };
+        // Queue every sensitive card showing that is not already
+        // pending and was not decided/timed out in the last
+        // 5 minutes. text is the card text with button-label lines
+        // stripped, whitespace collapsed, capped at 600 chars;
+        // label is its first remaining line (<= 120 chars).
+        const queueSensitiveCards = (now) => {
+          if (!discordApproval()) return 0;
+          if (!Array.isArray(window.__museSensitiveApprovalQueue)) window.__museSensitiveApprovalQueue = [];
+          pruneSensitiveDecided(now);
+          let queued = 0;
+          for (const card of collectApprovalCards()) {
+            if (!card.category) continue;
+            if (sensitiveDecidedAt.has(card.id)) continue;
+            if (window.__museSensitiveApprovalQueue.some((e) => e && e.id === card.id)) continue;
+            const lines = ctxTextOf(card.txt, card.btns).split(/\n+/)
+              .map((s) => s.trim()).filter(Boolean);
+            const text = lines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 600);
+            const affirm = affirmativeBtnOf(card.btns);
+            const label = (lines[0] || (affirm ? getLbl(affirm) : ''))
+              .replace(/\s+/g, ' ').trim().slice(0, 120);
+            window.__museSensitiveApprovalQueue.push({
+              id: card.id, at: now, label, text, category: card.category,
+            });
+            queued++;
+          }
+          if (window.__museSensitiveApprovalQueue.length > 50) {
+            window.__museSensitiveApprovalQueue.splice(
+              0, window.__museSensitiveApprovalQueue.length - 50);
+          }
+          return queued;
+        };
+        window.__museSensitiveApprovalDrain = () => {
+          if (!Array.isArray(window.__museSensitiveApprovalQueue)) {
+            window.__museSensitiveApprovalQueue = [];
+            return [];
+          }
+          return window.__museSensitiveApprovalQueue.splice(
+            0, window.__museSensitiveApprovalQueue.length);
+        };
+        const markSensitiveDecided = (id) => {
+          const now = Date.now();
+          pruneSensitiveDecided(now);
+          sensitiveDecidedAt.set(id, now);
+          if (Array.isArray(window.__museSensitiveApprovalQueue)) {
+            for (let i = window.__museSensitiveApprovalQueue.length - 1; i >= 0; i--) {
+              const e = window.__museSensitiveApprovalQueue[i];
+              if (e && e.id === id) window.__museSensitiveApprovalQueue.splice(i, 1);
+            }
+          }
+        };
+        // Timeout marker: suppress requeue of this id for 5 minutes
+        // without clicking approve or reject on the card.
+        window.__museSensitiveApprovalTimeout = (id) => {
+          if (typeof id !== 'string' || !id) return false;
+          markSensitiveDecided(id);
+          return true;
+        };
+        // Apply a Discord decision to the card still showing with
+        // this fingerprint id: approve clicks its single affirmative
+        // (never "Always allow"), reject clicks its reject button.
+        // The decision time is recorded either way, so the same id
+        // is not requeued for 5 minutes. Returns whether a button
+        // was clicked (false when the card is gone or has no
+        // unambiguous button for the decision).
+        window.__museSensitiveApprovalDecide = (id, approve) => {
+          try {
+            if (typeof id !== 'string' || !id) return false;
+            markSensitiveDecided(id);
+            const card = collectApprovalCards().find((c) => c.id === id);
+            if (!card) return false;
+            const btn = approve ? affirmativeBtnOf(card.btns)
+              : card.btns.find((b) => REJECT_BTN_RE.test(getLbl(b)));
+            if (!btn) return false;
+            btn.click();
+            return true;
+          } catch (_) { return false; }
+        };
         // Broader read-only detector for sidebar / macOS alerts: detects BOTH dialogs AND inline chat approval cards,
         // including sensitive/dangerous confirmations and background-hidden WebViews.
         const hasPendingApproval = () => {
@@ -1139,10 +1364,18 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         };
         window.__museScanAutoApprove = () => {
           const mode = autoApproveMode();
-          if (mode === 'off') return false;
+          const discord = discordApproval();
+          if (mode === 'off' && !discord) return false;
           const now = Date.now();
           if (window.__museAutoApproveBackground !== true) backgroundSince = 0;
-          const btn = findApprovalTarget();
+          // Sensitive cards queue for Discord first; a separate
+          // non-sensitive card may still auto-approve below.
+          // findApprovalTarget never returns a sensitive card while
+          // Discord approval is on (see vetApprovalScope), and with
+          // auto-approve off nothing is auto-clicked at all — the
+          // scan then only queues and surfaces via the Review bar.
+          if (discord) queueSensitiveCards(now);
+          const btn = mode === 'off' ? null : findApprovalTarget();
           if (!btn) {
             // A card is already showing but stays manual: record its
             // fingerprint and never reopen its entry over it (the old
@@ -1187,6 +1420,11 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               clearManual();
               reviewOpenedAt = 0;
             }
+            // Discord-only (auto-approve off): Review-bar surfacing
+            // above is allowed so a hidden sensitive card can be
+            // queued, but the page is not navigated/reloaded and
+            // the global Approvals panel is not opened.
+            if (mode === 'off') return false;
             if (window.__museAutoApproveBackground !== true) { noEntrySince = 0; return false; }
             if (manualSuppressUntil > now) return false;
             if (maybeRefreshBackground(now)) return false;
@@ -1218,7 +1456,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           noEntrySince = 0;
           return true;
         };
-        setInterval(() => { try { if (autoApproveMode() !== 'off') window.__museScanAutoApprove(); } catch (_) {} }, 1400);
+        setInterval(() => { try { if (autoApproveMode() !== 'off' || discordApproval()) window.__museScanAutoApprove(); } catch (_) {} }, 1400);
 
         // Quick /slash Skill palette inside Muse composer
         const ensurePalette = () => {

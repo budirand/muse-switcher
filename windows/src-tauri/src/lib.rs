@@ -5,6 +5,7 @@ mod manager;
 mod models;
 mod muse_scripts;
 mod relay;
+mod telegram;
 mod updater;
 
 use manager::AppManager;

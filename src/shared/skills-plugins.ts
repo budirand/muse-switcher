@@ -157,7 +157,7 @@ export function createDefaultBuiltinPlugins(nowMs = Date.now()): PluginRecord[] 
         maxWidthPx: 1080,
       },
       customCss:
-        "/* Muse 宽屏阅读增强 */\nmain [class*='max-w-'] { max-width: 1080px !important; }",
+        "/* Muse wide reading enhancer */\nmain [class*='max-w-'] { max-width: 1080px !important; }",
       updatedAtMs: nowMs,
     },
     {
@@ -470,7 +470,7 @@ export const SAMPLE_CUSTOM_PLUGIN_MANIFEST = JSON.stringify(
     author: "Community",
     category: "bundle",
     description: "Includes a code-review slash command, compact-reading CSS, and a PR review skill pack.",
-    customCss: "/* 更紧凑的对话行高 */\nmain p { line-height: 1.62; }",
+    customCss: "/* More compact chat line height */\nmain p { line-height: 1.62; }",
     slashCommands: [
       {
         command: "pr-review",

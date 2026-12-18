@@ -149,6 +149,90 @@ export function stripRoutingMentions(
   return cleaned || content.trim();
 }
 
+export interface MentionTaskAssignment {
+  key: MemberKey;
+  alias: string;
+  task: string;
+}
+
+export interface SplitMentionTasks {
+  sharedContext: string;
+  assignments: MentionTaskAssignment[];
+}
+
+function cleanTaskSegment(raw: string): string {
+  return raw
+    .replace(/^[\s:：,，、;；\-–—]+/, "")
+    .replace(/[\s,，;；:：]+$/, "")
+    .trim();
+}
+
+/**
+ * Splits a normal group-chat message like
+ * "@mio do task A, @yer do task B" into one task per mentioned member.
+ * Text before the first mention becomes shared context for everyone.
+ * Returns null (caller falls back to whole-message delivery) when the
+ * message is ambiguous: fewer than two distinct mentioned members, an
+ * empty task segment, or an @all/@muse routing mention is present.
+ */
+export function splitMentionTasks(
+  content: string,
+  eligibleMembers: EligibleMember[]
+): SplitMentionTasks | null {
+  const lower = content.toLowerCase();
+  if (/(^|\s)@(all|muse|api|cli)(?![a-z0-9])/i.test(content)) return null;
+  if (content.includes("@全体") || content.includes("@所有人")) return null;
+
+  interface Hit { start: number; end: number; member: EligibleMember }
+  const hits: Hit[] = [];
+  for (const member of eligibleMembers) {
+    const alias = member.alias.trim();
+    if (!alias) continue;
+    const needle = `@${alias.toLowerCase()}`;
+    let from = 0;
+    for (;;) {
+      const idx = lower.indexOf(needle, from);
+      if (idx < 0) break;
+      const prev = idx > 0 ? content[idx - 1] : undefined;
+      const next = content[idx + needle.length];
+      const lastChar = alias[alias.length - 1];
+      if (!isAsciiAlnum(prev) && !(isAsciiAlnum(lastChar) && isAsciiAlnum(next))) {
+        hits.push({ start: idx, end: idx + needle.length, member });
+      }
+      from = idx + needle.length;
+    }
+  }
+  hits.sort((a, b) => a.start - b.start);
+  // Drop overlapping hits (e.g. a shorter alias inside a longer one).
+  const clean: Hit[] = [];
+  for (const hit of hits) {
+    if (clean.length > 0 && hit.start < clean[clean.length - 1].end) continue;
+    clean.push(hit);
+  }
+  const distinct = new Set(clean.map((h) => memberKeyId(h.member.key)));
+  if (distinct.size < 2) return null;
+
+  const sharedContext = cleanTaskSegment(content.slice(0, clean[0].start));
+  const byKey = new Map<string, MentionTaskAssignment>();
+  for (let i = 0; i < clean.length; i += 1) {
+    const segEnd = i + 1 < clean.length ? clean[i + 1].start : content.length;
+    const task = cleanTaskSegment(content.slice(clean[i].end, segEnd));
+    if (!task) return null;
+    const id = memberKeyId(clean[i].member.key);
+    const existing = byKey.get(id);
+    if (existing) existing.task = `${existing.task}\n${task}`;
+    else byKey.set(id, { key: clean[i].member.key, alias: clean[i].member.alias, task });
+  }
+  return { sharedContext, assignments: [...byKey.values()] };
+}
+
+/** Builds the per-member message text for a split-task assignment. */
+export function buildSplitTaskContent(sharedContext: string, task: string): string {
+  const ctx = sharedContext.trim();
+  if (!ctx) return task;
+  return `[Shared context]\n${ctx}\n\n[Your task]\n${task}`;
+}
+
 export interface AutoRouteContext {
   accounts: MuseAccountRecord[];
   externalAgents: ExternalAgentRecord[];

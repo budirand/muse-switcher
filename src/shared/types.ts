@@ -2,7 +2,7 @@ export type MemberKind = "muse" | "api" | "cli";
 export type AuthState = "unknown" | "authenticated" | "logged_out";
 export type ThemeMode = "system" | "light" | "dark";
 export type LanguageMode = "auto" | "zh-CN" | "en-US" | "id-ID";
-export type AppSection = "dashboard" | "accounts" | "groups" | "skills_plugins" | "discord" | "sync" | "settings";
+export type AppSection = "dashboard" | "accounts" | "groups" | "skills_plugins" | "discord" | "telegram" | "sync" | "settings";
 
 export interface ScheduledTaskItem {
   id: string;
@@ -436,6 +436,26 @@ export interface DiscordBridgeConfigView {
   roleIds: Record<string, string>;
   guildId: string;
   autoConnect: boolean;
+  reactionReceipts?: boolean;
+  sensitiveApproval?: boolean;
+  approverUserId?: string;
+}
+
+export interface TelegramBridgeConfigView {
+  hasBotToken: boolean;
+  chatId: string;
+  groupId: string;
+  streaming: boolean;
+  notifyOnComplete: boolean;
+  notifyThresholdSecs: number;
+  autoConnect: boolean;
+}
+
+export interface TelegramBridgeState {
+  status: "disconnected" | "connecting" | "connected" | "error";
+  botUsername: string | null;
+  log: string[];
+  error: string | null;
 }
 
 export interface DiscordBridgeState {
@@ -477,4 +497,6 @@ export interface ManagerSnapshot {
   autoApproveLog?: AutoApproveLogEntry[];
   discordConfig?: DiscordBridgeConfigView;
   discordState?: DiscordBridgeState;
+  telegramConfig?: TelegramBridgeConfigView;
+  telegramState?: TelegramBridgeState;
 }

@@ -188,6 +188,19 @@ export function createDefaultBuiltinPlugins(nowMs = Date.now()): PluginRecord[] 
       config: {},
       updatedAtMs: nowMs,
     },
+    {
+      id: "builtin-telegram-bridge",
+      name: "Telegram Bridge",
+      version: "1.0.0",
+      description:
+        "Connect a Telegram bot to your Muse group chat. Mention members with @shortname, split tasks per mention, stream replies, control with !commands. Only your configured chat ID is accepted.",
+      author: "Muse Switcher",
+      builtin: true,
+      enabled: false,
+      category: "connector",
+      config: {},
+      updatedAtMs: nowMs,
+    },
   ];
 }
 

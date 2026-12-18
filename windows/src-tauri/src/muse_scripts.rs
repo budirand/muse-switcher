@@ -1851,7 +1851,7 @@ pub fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_tex
           return n40 && (!baselineMainNorm || !baselineMainNorm.includes(n40));
         }) || headCandidates[0] || '';
         const promptHead = headPick.slice(0, 48);
-        const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+        const endMarker = "(Answer the 'Current question' directly; do not repeat the bracketed headings above)";
         const baselineMarkerCount = baselineMainText ? (baselineMainText.split(endMarker).length - 1) : 0;
         const baselineNeedleCount = (baselineMainText && promptNeedle) ? (baselineMainText.split(promptNeedle).length - 1) : 0;
         const baselineHeadCount = (baselineMainText && promptHead) ? (baselineMainText.split(promptHead).length - 1) : 0;
@@ -2225,9 +2225,9 @@ pub fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str, member_ali
           const nt = normWs(s);
           if (nt.length >= 12 && promptNormWs.includes(nt)) return true;
           if (job.promptHead && s.includes(job.promptHead) && s.length <= promptNorm.length + 120) return true;
-          if (promptNorm.startsWith('[阶段要求]') && s.startsWith('[阶段要求]') && s.length <= promptNorm.length + 120) return true;
+          if (((promptNorm.startsWith('[Stage requirements]') && s.startsWith('[Stage requirements]')) || (promptNorm.startsWith('[阶段要求]') && s.startsWith('[阶段要求]'))) && s.length <= promptNorm.length + 120) return true;
           if (job.promptNeedle && s === job.promptNeedle && s.length <= promptNorm.length + 12) return true;
-          if ((s.includes('不要复述上方方括号标题') || s.includes('不要重复上方协议标签') || s.includes('不要重复以上协议标签')) && (s.includes('[当前问题]') || s.includes('[用户问题]') || s.includes('[当前群聊发言]'))) return true;
+          if ((s.includes('do not repeat the bracketed headings above') || s.includes('不要复述上方方括号标题') || s.includes('不要重复上方协议标签') || s.includes('不要重复以上协议标签')) && (s.includes('[Current question]') || s.includes('[当前问题]') || s.includes('[用户问题]') || s.includes('[当前群聊发言]'))) return true;
           return false;
         };
 
@@ -2341,7 +2341,7 @@ pub fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str, member_ali
         const allNodes = rawNodeList.filter((el) => !isExcluded(el) && !isMessageWrapper(el) && isVis(el, 20, 12));
 
         const fullMain = extractCleanText(searchRoot, true);
-        const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+        const endMarker = "(Answer the 'Current question' directly; do not repeat the bracketed headings above)";
         const markerIdx = fullMain.lastIndexOf(endMarker);
         const needleIdx = job.promptNeedle ? fullMain.lastIndexOf(job.promptNeedle) : -1;
         const curMarkerCount = fullMain ? (fullMain.split(endMarker).length - 1) : 0;

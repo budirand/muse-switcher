@@ -8,6 +8,7 @@ use crate::crypto_backup::{
 use crate::group_engine::{
   build_group_member_prompt, build_review_stage_instruction, evaluate_account_quota,
   execute_local_cli_turn, execute_openai_api_turn, execute_plugin_webhook, parse_at_mentions,
+  split_mention_tasks,
   parse_skill_markdown, scan_local_skills_directory, serialize_skill_markdown,
   slugify_skill_name, summarize_latest_round, validate_custom_plugin_manifest, AccountQuotaEval,
   EligibleMember,
@@ -2897,7 +2898,8 @@ impl AppManager {
         let content = arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let targets: Option<Vec<MemberKey>> = arg0.get("targetMembers").and_then(|v| serde_json::from_value(v.clone()).ok());
         let auto_ch: Option<Vec<String>> = arg0.get("autoChannels").and_then(|v| serde_json::from_value(v.clone()).ok());
-        let snap = self.send_group_message(app, gid, content, targets, auto_ch).await?;
+        let split_by_mention = arg0.get("splitByMention").and_then(|v| v.as_bool()).unwrap_or(false);
+        let snap = self.send_group_message(app, gid, content, targets, auto_ch, split_by_mention).await?;
         Ok(serde_json::to_value(snap).unwrap())
       }
 
@@ -3704,6 +3706,7 @@ impl AppManager {
     content: String,
     target_members: Option<Vec<MemberKey>>,
     auto_channels: Option<Vec<String>>,
+    split_by_mention: bool,
   ) -> Result<ManagerSnapshot, String> {
     if content.is_empty() {
       return Err("发送内容不能为空".into());
@@ -3752,7 +3755,7 @@ impl AppManager {
         id: uuid::Uuid::new_v4().to_string(),
         role: "user".into(),
         sender: None,
-        sender_name: "我".into(),
+        sender_name: "Me".into(),
         content: content.clone(),
         created_at_ms: ts,
         status: "done".into(),
@@ -3763,13 +3766,32 @@ impl AppManager {
         auto_routed_channel: None,
       });
 
+      // Split tasks by mention (normal/parallel mode only; review and A2A
+      // keep their existing whole-message behavior). Falls back to the
+      // whole message when parsing is ambiguous or auto-routing is involved.
+      let split_contents: Vec<(MemberKey, String)> =
+        if split_by_mention && g_clone.workflow_mode == "parallel" {
+          match split_mention_tasks(&content, &eligible) {
+            Some(parts)
+              if dispatch_list.iter().all(|(m, ch)| {
+                ch.is_none() && parts.iter().any(|(k, _)| *k == m.key)
+              }) =>
+            {
+              parts
+            }
+            _ => Vec::new(),
+          }
+        } else {
+          Vec::new()
+        };
+
       let total = dispatch_list.len();
-      let mut jobs: Vec<(EligibleMember, String, Option<String>)> = Vec::new();
+      let mut jobs: Vec<(EligibleMember, String, Option<String>, String)> = Vec::new();
       for (idx, (m, auto_ch)) in dispatch_list.into_iter().enumerate() {
         let stage = if g_clone.workflow_mode == "review" && total >= 2 {
-          if idx == 0 { Some("方案初稿".into()) }
-          else if idx == total - 1 && total >= 3 { Some("综合定稿".into()) }
-          else { Some("交叉评审".into()) }
+          if idx == 0 { Some("Draft proposal".into()) }
+          else if idx == total - 1 && total >= 3 { Some("Final synthesis".into()) }
+          else { Some("Cross-review".into()) }
         } else {
           None
         };
@@ -3788,7 +3810,12 @@ impl AppManager {
           hop_depth: 0,
           auto_routed_channel: auto_ch.clone(),
         });
-        jobs.push((m, mid, auto_ch));
+        let member_content = split_contents
+          .iter()
+          .find(|(k, _)| *k == m.key)
+          .map(|(_, c)| c.clone())
+          .unwrap_or_else(|| content.clone());
+        jobs.push((m, mid, auto_ch, member_content));
       }
       (g_clone.workflow_mode, jobs)
     };
@@ -3801,11 +3828,11 @@ impl AppManager {
         mgr.run_review_pipeline(&app_c, &group_id, &content, jobs).await;
       });
     } else {
-      for (member, msg_id, auto_ch) in jobs {
+      for (member, msg_id, auto_ch, member_content) in jobs {
         let m_c = Arc::clone(&mgr);
         let a_c = app_c.clone();
         let gid_c = group_id.clone();
-        let raw_c = content.clone();
+        let raw_c = member_content;
         tauri::async_runtime::spawn(async move {
           let _ = m_c
             .run_member_turn_with_failover(&a_c, &gid_c, member, &msg_id, &raw_c, None, 0, auto_ch)
@@ -3890,7 +3917,7 @@ impl AppManager {
     app: &AppHandle,
     group_id: &str,
     raw_content: &str,
-    jobs: Vec<(EligibleMember, String, Option<String>)>,
+    jobs: Vec<(EligibleMember, String, Option<String>, String)>,
   ) {
     let draft_job = &jobs[0];
     let draft_instr = build_review_stage_instruction("draft", "", &draft_job.0.alias, &[]);
@@ -3908,7 +3935,7 @@ impl AppManager {
       .await
     else {
       for rest in jobs.iter().skip(1) {
-        self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("初稿失败，评审已跳过".into())), true).await;
+        self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("Draft failed; review skipped".into())), true).await;
       }
       return;
     };

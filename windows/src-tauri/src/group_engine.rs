@@ -131,19 +131,19 @@ pub fn build_review_stage_instruction(
   critiques: &[(String, String)],
 ) -> String {
   match stage {
-    "draft" => "你负责本轮【方案初稿】：请给出清晰、完整、结构化的第一版回答，便于其他成员评审。".into(),
+    "draft" => "You are responsible for this round's [Draft proposal] stage: give a clear, complete, structured first version so other members can review it.".into(),
     "critique" => format!(
-      "你负责本轮【交叉评审】：以下是「{draft_author}」给出的初稿，请重点指出遗漏、事实错误、边界风险或更好的替代方案，并给出具体修改建议：\n---\n{}\n---",
+      "You are responsible for this round's [Cross-review] stage. Below is the draft proposal by \"{draft_author}\". Focus on gaps, factual errors, edge-case risks, or better alternatives, and give concrete improvement suggestions:\n---\n{}\n---",
       draft_text.chars().take(3200).collect::<String>()
     ),
     _ => {
       let mut block = format!(
-        "你负责本轮【综合定稿】：请吸收初稿与所有评审意见，输出最终完整、可直接落地的定稿方案。\n【初稿 · {draft_author}】：\n{}\n",
+        "You are responsible for this round's [Final synthesis] stage: incorporate the draft and all review feedback, and produce the final, complete, ready-to-use version.\n[Draft · {draft_author}]:\n{}\n",
         draft_text.chars().take(2400).collect::<String>()
       );
       for (author, txt) in critiques {
         block.push_str(&format!(
-          "\n【评审 · {author}】：\n{}\n",
+          "\n[Review · {author}]:\n{}\n",
           txt.chars().take(1600).collect::<String>()
         ));
       }
@@ -170,12 +170,12 @@ pub fn build_group_member_prompt(
     .map(|r| r.role.trim())
     .filter(|r| !r.is_empty())
   {
-    sys_parts.push(format!("[你的角色定位]\n{role}"));
+    sys_parts.push(format!("[Your role]\n{role}"));
   }
   if include_knowledge {
     if !group.shared_context.trim().is_empty() {
       sys_parts.push(format!(
-        "[群聊共享上下文]\n{}",
+        "[Group shared context]\n{}",
         group.shared_context.trim().chars().take(3600).collect::<String>()
       ));
     }
@@ -186,7 +186,7 @@ pub fn build_group_member_prompt(
       .map(|s| format!("### {}\n{}", s.name, s.content.trim()))
       .collect();
     if !enabled_skills.is_empty() {
-      sys_parts.push(format!("[已启用共享技能]\n{}", enabled_skills.join("\n\n")));
+      sys_parts.push(format!("[Enabled shared skills]\n{}", enabled_skills.join("\n\n")));
     }
   }
   if group.workflow_mode == "a2a_relay" && hop_depth < group.max_relay_hops {
@@ -197,7 +197,7 @@ pub fn build_group_member_prompt(
       .collect();
     if !peers.is_empty() {
       sys_parts.push(format!(
-        "[A2A 协作接力]\n你是群聊成员「{member_alias}」。如需把下一步交给其他成员处理，可在回复末尾 @对应成员（可选：{}）。",
+        "[A2A handoff]\nYou are the group member \"{member_alias}\". If another member should handle the next step, mention them at the end of your reply (options: {}).",
         peers.join(" ")
       ));
     }
@@ -207,10 +207,10 @@ pub fn build_group_member_prompt(
   let mut user_parts = Vec::new();
   if let Some(st) = stage_instruction {
     if !st.trim().is_empty() {
-      user_parts.push(format!("[阶段要求]\n{}", st.trim()));
+      user_parts.push(format!("[Stage requirements]\n{}", st.trim()));
     }
   }
-  user_parts.push(format!("[当前问题]\n{}", raw_user_content.trim()));
+  user_parts.push(format!("[Current question]\n{}", raw_user_content.trim()));
   let user_prompt = user_parts.join("\n\n");
 
   let mut web_parts = Vec::new();
@@ -218,13 +218,114 @@ pub fn build_group_member_prompt(
     web_parts.push(system_prompt.clone());
   }
   web_parts.push(user_prompt.clone());
-  web_parts.push("（请直接回答「当前问题」，不要复述上方方括号标题）".into());
+  web_parts.push("(Answer the 'Current question' directly; do not repeat the bracketed headings above)".into());
 
   BuiltGroupPrompt {
     system_prompt,
     user_prompt,
     combined_web_prompt: web_parts.join("\n\n"),
   }
+}
+
+fn clean_task_segment(raw: &str) -> String {
+  raw
+    .trim_matches(|c: char| c.is_whitespace() || ":：,，、;；-–—".contains(c))
+    .trim()
+    .to_string()
+}
+
+/// Splits a normal group-chat message like "@mio do task A, @yer do task B"
+/// into one task per mentioned member. Text before the first mention becomes
+/// shared context. Returns None (caller falls back to whole-message delivery)
+/// when ambiguous: fewer than two distinct mentioned members, an empty task
+/// segment, or an @all/@muse routing mention is present.
+/// Mirrors splitMentionTasks in src/shared/group-engine.ts.
+pub fn split_mention_tasks(
+  content: &str,
+  eligible: &[EligibleMember],
+) -> Option<Vec<(MemberKey, String)>> {
+  let lower = content.to_lowercase();
+  // Byte indices into `lower` are used to slice `content`; bail out if
+  // lowercasing changed byte lengths (rare Unicode cases) to stay safe.
+  if lower.len() != content.len() {
+    return None;
+  }
+  for routing in ["@all", "@muse", "@api", "@cli"] {
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(routing) {
+      let idx = from + rel;
+      let prev_ok = idx == 0 || !content[..idx].chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+      let next = content[idx + routing.len()..].chars().next();
+      if prev_ok && !next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+      }
+      from = idx + routing.len();
+    }
+  }
+  if content.contains("@全体") || content.contains("@所有人") {
+    return None;
+  }
+
+  // (start, end, member index) byte ranges of mention hits.
+  let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+  for (mi, m) in eligible.iter().enumerate() {
+    let alias = m.alias.trim();
+    if alias.is_empty() {
+      continue;
+    }
+    let needle = format!("@{}", alias.to_lowercase());
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&needle) {
+      let idx = from + rel;
+      let end = idx + needle.len();
+      let prev_ok = idx == 0 || !content[..idx].chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+      let next = content[end..].chars().next();
+      let last_alnum = alias.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+      if prev_ok && !(last_alnum && next.is_some_and(|c| c.is_ascii_alphanumeric())) {
+        hits.push((idx, end, mi));
+      }
+      from = end;
+    }
+  }
+  hits.sort_by_key(|h| h.0);
+  let mut clean: Vec<(usize, usize, usize)> = Vec::new();
+  for hit in hits {
+    if clean.last().is_some_and(|last| hit.0 < last.1) {
+      continue;
+    }
+    clean.push(hit);
+  }
+  let mut distinct: Vec<usize> = Vec::new();
+  for h in &clean {
+    if !distinct.contains(&h.2) {
+      distinct.push(h.2);
+    }
+  }
+  if distinct.len() < 2 {
+    return None;
+  }
+
+  let shared = clean_task_segment(&content[..clean[0].0]);
+  let mut out: Vec<(MemberKey, String)> = Vec::new();
+  for (i, hit) in clean.iter().enumerate() {
+    let seg_end = if i + 1 < clean.len() { clean[i + 1].0 } else { content.len() };
+    let task = clean_task_segment(&content[hit.1..seg_end]);
+    if task.is_empty() {
+      return None;
+    }
+    let key = eligible[hit.2].key.clone();
+    if let Some(existing) = out.iter_mut().find(|(k, _)| *k == key) {
+      existing.1 = format!("{}\n{task}", existing.1);
+    } else {
+      let text = if shared.is_empty() {
+        task
+      } else {
+        format!("[Shared context]\n{shared}\n\n[Your task]\n{task}")
+      };
+      out.push((key, text));
+    }
+  }
+  Some(out)
 }
 
 pub fn summarize_latest_round(group: &GroupChatRecord) -> Option<String> {
@@ -235,7 +336,7 @@ pub fn summarize_latest_round(group: &GroupChatRecord) -> Option<String> {
     .filter(|m| m.role == "assistant" && m.status == "done" && !m.content.trim().is_empty())
     .map(|m| {
       format!(
-        "- **{}**：{}",
+        "- **{}**: {}",
         m.sender_name,
         m.content.trim().chars().take(480).collect::<String>()
       )
@@ -244,7 +345,7 @@ pub fn summarize_latest_round(group: &GroupChatRecord) -> Option<String> {
   if replies.is_empty() {
     return None;
   }
-  Some(format!("### 话题：{q}\n{}", replies.join("\n")))
+  Some(format!("### Topic: {q}\n{}", replies.join("\n")))
 }
 
 pub async fn execute_openai_api_turn<F>(
@@ -442,7 +543,7 @@ pub fn parse_skill_markdown(
 ) -> SkillRecord {
   let mut name = fallback_name.to_string();
   let mut description = String::new();
-  let mut category = "自定义".to_string();
+  let mut category = "Custom".to_string();
   let mut scope = "global".to_string();
   let mut body = raw.trim().to_string();
 

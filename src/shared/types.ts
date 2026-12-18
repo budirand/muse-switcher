@@ -2,7 +2,7 @@ export type MemberKind = "muse" | "api" | "cli";
 export type AuthState = "unknown" | "authenticated" | "logged_out";
 export type ThemeMode = "system" | "light" | "dark";
 export type LanguageMode = "auto" | "zh-CN" | "en-US" | "id-ID";
-export type AppSection = "dashboard" | "accounts" | "groups" | "skills_plugins" | "sync" | "settings";
+export type AppSection = "dashboard" | "accounts" | "groups" | "skills_plugins" | "discord" | "sync" | "settings";
 
 export interface ScheduledTaskItem {
   id: string;
@@ -419,6 +419,34 @@ export interface MuseStoreFile {
   settings: AppSettings;
 }
 
+export interface DiscordChannelMapping {
+  channelId: string;
+  memberAliases: string[];
+}
+
+export interface DiscordBridgeConfigView {
+  hasBotToken: boolean;
+  channelId: string;
+  groupId: string;
+  streaming: boolean;
+  notifyOnComplete: boolean;
+  notifyThresholdSecs: number;
+  channelMappings: DiscordChannelMapping[];
+  memberBotTokenKeys: string[];
+  roleIds: Record<string, string>;
+  guildId: string;
+  autoConnect: boolean;
+}
+
+export interface DiscordBridgeState {
+  status: "disconnected" | "connecting" | "connected" | "error";
+  botUsername: string | null;
+  botUserId: string | null;
+  memberBots: Record<string, string>;
+  log: string[];
+  error: string | null;
+}
+
 export interface ManagerSnapshot {
   platform: string;
   appVersion: string;
@@ -447,4 +475,6 @@ export interface ManagerSnapshot {
   downloads?: DownloadItemRecord[];
   relayState?: RelayState;
   autoApproveLog?: AutoApproveLogEntry[];
+  discordConfig?: DiscordBridgeConfigView;
+  discordState?: DiscordBridgeState;
 }

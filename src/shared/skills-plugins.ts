@@ -175,6 +175,19 @@ export function createDefaultBuiltinPlugins(nowMs = Date.now()): PluginRecord[] 
       },
       updatedAtMs: nowMs,
     },
+    {
+      id: "builtin-discord-bridge",
+      name: "Discord Bridge",
+      version: "1.0.0",
+      description:
+        "Connect a Discord channel to your Muse group chat. Mention members with @roles, split tasks per mention, stream replies via webhook, control with !commands, multi-channel and per-member bots.",
+      author: "Muse Switcher",
+      builtin: true,
+      enabled: false,
+      category: "connector",
+      config: {},
+      updatedAtMs: nowMs,
+    },
   ];
 }
 
@@ -188,6 +201,13 @@ export function ensureBuiltinPlugins(existing: PluginRecord[]): PluginRecord[] {
       result.push({
         ...def,
         ...prev,
+        // Refresh built-in name/description so legacy localized
+        // strings are replaced with the current English text.
+        name: def.name,
+        description: def.description,
+        version: def.version,
+        author: def.author,
+        category: def.category,
         builtin: true,
         config: { ...def.config, ...(prev.config || {}) },
       });

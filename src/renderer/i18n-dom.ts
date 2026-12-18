@@ -1077,6 +1077,7 @@ const ID_PHRASES: Record<string, string> = {
   "All target members reply in parallel": "Semua anggota tujuan membalas paralel",
   "1st drafts → middle review → last synthesizes": "Pertama membuat draf → tengah me-review → terakhir menyimpulkan",
   "Members can @mention each other to relay": "Anggota bisa saling @mention untuk mengoper",
+  "Split tasks by mention": "Bagi tugas per mention",
   "Pin Context": "Sematkan Konteks",
   "Pin Round": "Sematkan Ronde Ini",
   "@Muse Auto-Route": "@Muse Pilih Otomatis",

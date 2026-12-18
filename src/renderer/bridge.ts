@@ -121,6 +121,7 @@ export interface MuseDesktopApi {
     content: string;
     targetMembers?: MemberKey[];
     autoChannels?: MemberKind[];
+    splitByMention?: boolean;
   }) => Promise<ManagerSnapshot>;
   retryGroupMessage: (groupId: string, messageId: string) => Promise<ManagerSnapshot>;
 

@@ -2030,7 +2030,49 @@ button {
   font-weight: 600;
 }
 
+.mention-menu {
+  position: absolute;
+  left: 10px;
+  bottom: calc(100% + 6px);
+  min-width: 200px;
+  max-width: 320px;
+  max-height: 240px;
+  overflow-y: auto;
+  background: var(--panel-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  box-shadow: var(--card-shadow);
+  padding: 5px;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mention-menu[hidden] {
+  display: none;
+}
+
+.mention-item {
+  text-align: left;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.mention-item:hover,
+.mention-item.active {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
 .composer-box {
+  position: relative;
   display: flex;
   gap: 10px;
   align-items: flex-end;

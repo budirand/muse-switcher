@@ -236,6 +236,9 @@ function mergeSharedCapabilities(incoming: SharedCapabilityItem[]): number {
   saveSharedCapabilities();
   return addedOrUpdated;
 }
+let groupSplitByMention = (() => {
+  try { return localStorage.getItem("muse_group_split_mention_v1") !== "0"; } catch { return true; }
+})();
 let selectedGroupTargets: MemberKey[] = [];
 let selectedAutoChannels: MemberKind[] = [];
 let groupDraftInput = "";
@@ -1688,8 +1691,11 @@ function renderGroupStage(): string {
                 return `<button class="chip ${active ? "active" : ""}" data-toggle-target="${esc(memberId(m.key))}">@${esc(m.name)}</button>`;
               })
               .join("")}
+            <div class="spacer"></div>
+            <button class="chip ${groupSplitByMention ? "active" : ""}" id="chip-split-mention" title="When on, '@mio task A @yer task B' sends each member only their own task (normal mode only)">${ICO.groups} Split tasks by mention</button>
           </div>
           <div class="composer-box">
+            <div class="mention-menu" id="mention-menu" hidden></div>
             <textarea id="group-input" rows="2" placeholder="Ask a group chat question (⌘/Ctrl + Enter to send, supports @member or @Muse)…">${esc(groupDraftInput)}</textarea>
             <button class="btn primary" id="btn-group-send" style="height:36px;padding:0 16px">${ICO.send} Send</button>
           </div>
@@ -4088,12 +4094,93 @@ function bindEvents(): void {
     };
   });
 
+  document.getElementById("chip-split-mention")?.addEventListener("click", () => {
+    groupSplitByMention = !groupSplitByMention;
+    try { localStorage.setItem("muse_group_split_mention_v1", groupSplitByMention ? "1" : "0"); } catch {}
+    render();
+  });
+
   const groupInput = document.getElementById("group-input") as HTMLTextAreaElement | null;
   if (groupInput) {
+    // @mention autocomplete: typing @ opens a member dropdown; filter as you
+    // type, click or Enter/Tab selects, arrow keys navigate, Esc closes.
+    const mentionMenu = document.getElementById("mention-menu") as HTMLDivElement | null;
+    let mentionItems: string[] = [];
+    let mentionIndex = 0;
+    let mentionStart = -1;
+    const closeMentionMenu = () => {
+      mentionItems = [];
+      mentionStart = -1;
+      if (mentionMenu) { mentionMenu.hidden = true; mentionMenu.innerHTML = ""; }
+    };
+    const paintMentionMenu = () => {
+      if (!mentionMenu) return;
+      if (mentionItems.length === 0) { closeMentionMenu(); return; }
+      mentionMenu.hidden = false;
+      mentionMenu.innerHTML = mentionItems
+        .map(
+          (name, i) =>
+            `<button type="button" class="mention-item ${i === mentionIndex ? "active" : ""}" data-mention-name="${esc(name)}">@${esc(name)}</button>`
+        )
+        .join("");
+      mentionMenu.querySelectorAll<HTMLElement>("[data-mention-name]").forEach((el) => {
+        el.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          pickMention(el.dataset.mentionName || "");
+        });
+      });
+    };
+    const updateMentionMenu = () => {
+      const caret = groupInput.selectionStart ?? groupInput.value.length;
+      const before = groupInput.value.slice(0, caret);
+      const m = before.match(/(^|\s)@([^\s@]*)$/);
+      if (!m) { closeMentionMenu(); return; }
+      const query = m[2].toLowerCase();
+      mentionStart = caret - m[2].length - 1;
+      const g = getActiveGroup();
+      const names = g ? g.members.map((mm) => resolveMemberName(mm)) : [];
+      const all = [...names, "all", ...(names.length > 0 ? ["Muse"] : [])];
+      mentionItems = all.filter((n) => n.toLowerCase().includes(query));
+      mentionIndex = 0;
+      paintMentionMenu();
+    };
+    const pickMention = (name: string) => {
+      if (!name || mentionStart < 0) { closeMentionMenu(); return; }
+      const caret = groupInput.selectionStart ?? groupInput.value.length;
+      const insert = `@${name} `;
+      groupInput.value = groupInput.value.slice(0, mentionStart) + insert + groupInput.value.slice(caret);
+      const pos = mentionStart + insert.length;
+      groupInput.setSelectionRange(pos, pos);
+      groupDraftInput = groupInput.value;
+      closeMentionMenu();
+      groupInput.focus();
+    };
     groupInput.addEventListener("input", () => {
       groupDraftInput = groupInput.value;
+      updateMentionMenu();
+    });
+    groupInput.addEventListener("blur", () => {
+      window.setTimeout(closeMentionMenu, 120);
     });
     groupInput.addEventListener("keydown", (e) => {
+      if (mentionItems.length > 0 && mentionMenu && !mentionMenu.hidden) {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          mentionIndex = (mentionIndex + (e.key === "ArrowDown" ? 1 : -1) + mentionItems.length) % mentionItems.length;
+          paintMentionMenu();
+          return;
+        }
+        if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey) || e.key === "Tab") {
+          e.preventDefault();
+          pickMention(mentionItems[mentionIndex]);
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeMentionMenu();
+          return;
+        }
+      }
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
         document.getElementById("btn-group-send")?.click();
@@ -4116,6 +4203,7 @@ function bindEvents(): void {
         content: text,
         targetMembers: selectedGroupTargets.length > 0 ? selectedGroupTargets : undefined,
         autoChannels: selectedAutoChannels.length > 0 ? selectedAutoChannels : undefined,
+        splitByMention: groupSplitByMention && g.workflowMode === "parallel",
       })
     );
   });

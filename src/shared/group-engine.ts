@@ -483,11 +483,52 @@ const UI_CHROME_LINES = new Set([
  * trailing block, e.g. "Muse\nConnected\nApprovals history") from a
  * reply. Mirrors strip_ui_chrome in windows group_engine.rs.
  */
+function normalizeChromeLine(line: string): string {
+  return line.trim().replace(/[.\u2026\s]+$/, "").toLowerCase();
+}
+
+function isUiChromeLine(line: string): boolean {
+  const t = normalizeChromeLine(line);
+  if (t === "" || UI_CHROME_LINES.has(t)) return true;
+  return (
+    t === "use your browser on another device" ||
+    t ===
+      "let muse use the chrome extension on windows? muse will be able to open and read pages, click, and type there" ||
+    /^(?:allowed|denied|approved|rejected|always allowed|site always allowed) \u00b7 (?:just now|\d+[smhdw](?: ago)?|\d+ (?:seconds?|minutes?|hours?|days?|weeks?) ago|an? (?:minute|hour|day|week) ago)$/.test(t) ||
+    /^share info with \S+$/.test(t) ||
+    /^muse wants to check whether .+$/.test(t)
+  );
+}
+
+function isUiChromeAnchor(lines: string[], i: number): boolean {
+  const t = normalizeChromeLine(lines[i]);
+  if (
+    t === "approvals history" ||
+    t === "approvals" ||
+    t === "use your browser on another device" ||
+    /^share info with \S+$/.test(t)
+  ) {
+    return true;
+  }
+  return (
+    t === "muse" &&
+    i + 1 < lines.length &&
+    normalizeChromeLine(lines[i + 1]) === "connected"
+  );
+}
+
 export function stripUiChrome(text: string): string {
-  const lines = text.trimEnd().split(/\r?\n/);
+  let lines = text.trimEnd().split(/\r?\n/);
+  const anchor = lines.findIndex((_, i) => isUiChromeAnchor(lines, i));
+  if (anchor >= 0) {
+    lines = [
+      ...lines.slice(0, anchor),
+      ...lines.slice(anchor).filter((line) => !isUiChromeLine(line)),
+    ];
+  }
   while (lines.length > 0) {
-    const t = lines[lines.length - 1].trim().replace(/[.\u2026\s]+$/, "").toLowerCase();
-    if (t === "" || UI_CHROME_LINES.has(t)) lines.pop();
+    const t = normalizeChromeLine(lines[lines.length - 1]);
+    if (t === "" || isUiChromeLine(lines[lines.length - 1])) lines.pop();
     else break;
   }
   return lines.join("\n").trimEnd();

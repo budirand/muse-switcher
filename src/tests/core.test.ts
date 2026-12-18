@@ -310,6 +310,40 @@ describe("Split tasks by mention", () => {
       "Muse is connected.\nApprovals history matters here"
     );
     assert.equal(stripUiChrome("Muse\nConnected\nApprovals history"), "");
+    assert.equal(
+      stripUiChrome([
+        "Ini brody.",
+        "Muse",
+        "Connected",
+        "Approvals history",
+        "Use your browser on another device",
+        "Let Muse use the Chrome extension on Windows? Muse will be able to open and read pages, click, and type there.",
+        "Allowed \u00b7 10m ago",
+        "Use your browser on another device",
+        "Let Muse use the Chrome extension on Windows? Muse will be able to open and read pages, click, and type there.",
+        "Allowed \u00b7 21m ago",
+        "Use your browser on another device",
+        "Let Muse use the Chrome extension on Windows? Muse will be able to open and read pages, click, and type there.",
+        "Allowed \u00b7 2h ago",
+      ].join("\n")),
+      "Ini brody."
+    );
+    assert.equal(
+      stripUiChrome([
+        "Hasilnya siap.",
+        "Approvals history",
+        "Share info with github.com",
+        "Muse wants to check whether the repository is safe.",
+        "Site always allowed \u00b7 20h ago",
+      ].join("\n")),
+      "Hasilnya siap."
+    );
+    assert.equal(
+      stripUiChrome(
+        "Use your browser on another device if this one fails.\nAllowed \u00b7 10m ago is what the banner said."
+      ),
+      "Use your browser on another device if this one fails.\nAllowed \u00b7 10m ago is what the banner said."
+    );
   });
 
   it("prefers short names over email aliases", () => {

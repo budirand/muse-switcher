@@ -6386,7 +6386,7 @@ impl AppManager {
   async fn telegram_send_plain(&self, chat_id: &str, content: &str) {
     let (token, _) = self.telegram_token().await;
     if token.is_empty() {
-      return false;
+      return;
     }
     for chunk in discord::chunk_text(content, 4000) {
       let _ = telegram::send_message(&token, chat_id, &chunk).await;
@@ -6410,7 +6410,7 @@ impl AppManager {
     };
     let (token, _) = self.telegram_token().await;
     if token.is_empty() {
-      return;
+      return false;
     }
     let prefix = format!("@{}: ", member.alias);
     let mut posted: Option<i64> = None;

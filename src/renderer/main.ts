@@ -3827,7 +3827,7 @@ function openCreateGroupModal(): Promise<void> {
     kind: "group",
     editingId: null,
     name: "",
-    members: snapshot?.accounts.slice(0, 2).map((a) => ({ kind: "muse", id: a.id })) || [],
+    members: snapshot?.accounts.map((a) => ({ kind: "muse", id: a.id })) || [],
   });
 }
 
@@ -5380,6 +5380,14 @@ function bindEvents(): void {
         const [kind, id] = cb.dataset.grpMember!.split(":") as [MemberKind, string];
         members.push({ kind, id });
       });
+      if (!name.trim()) {
+        showToast("Group name cannot be empty — type a name for the group first", true);
+        return;
+      }
+      if (members.length === 0) {
+        showToast("Select at least one group member", true);
+        return;
+      }
       void runAction(async () => {
         if (m.editingId) await api.updateGroupChat(m.editingId, name, members);
         else await api.createGroupChat(name, members);

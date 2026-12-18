@@ -168,10 +168,24 @@ export interface MuseDesktopApi {
     autoConnect?: boolean;
     channelMappings?: Array<{ channelId: string; memberAliases: string[] }>;
     memberBotTokens?: Record<string, string>;
+    reactionReceipts?: boolean;
+    sensitiveApproval?: boolean;
+    approverUserId?: string;
   }) => Promise<ManagerSnapshot>;
   discordConnect: () => Promise<ManagerSnapshot>;
   discordDisconnect: () => Promise<ManagerSnapshot>;
   discordSyncRoles: () => Promise<ManagerSnapshot>;
+  updateTelegramConfig: (payload: {
+    botToken?: string;
+    chatId?: string;
+    groupId?: string;
+    streaming?: boolean;
+    notifyOnComplete?: boolean;
+    notifyThresholdSecs?: number;
+    autoConnect?: boolean;
+  }) => Promise<ManagerSnapshot>;
+  telegramConnect: () => Promise<ManagerSnapshot>;
+  telegramDisconnect: () => Promise<ManagerSnapshot>;
   updatePluginConfig: (
     pluginId: string,
     config: Record<string, unknown>,
@@ -340,6 +354,9 @@ export function createNativeMuseApi(): MuseDesktopApi {
     discordConnect: () => invoke("discordConnect"),
     discordDisconnect: () => invoke("discordDisconnect"),
     discordSyncRoles: () => invoke("discordSyncRoles"),
+    updateTelegramConfig: (payload) => invoke("updateTelegramConfig", payload),
+    telegramConnect: () => invoke("telegramConnect"),
+    telegramDisconnect: () => invoke("telegramDisconnect"),
     updatePluginConfig: (pluginId, config, customCss) =>
       invoke("updatePluginConfig", pluginId, config, customCss),
     installCustomPlugin: (rawJson) => invoke("installCustomPlugin", rawJson),

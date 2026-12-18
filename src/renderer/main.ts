@@ -734,7 +734,7 @@ function renderSidebarDownloadPill(): string {
 }
 
 function sectionHasSidebar(sec: AppSection): boolean {
-  return sec === "dashboard" || sec === "accounts" || sec === "groups" || sec === "skills_plugins" || sec === "discord";
+  return sec === "dashboard" || sec === "accounts" || sec === "groups" || sec === "skills_plugins" || sec === "discord" || sec === "telegram";
 }
 
 // ------------------------------------------------------------------ Unified Top Bar
@@ -790,7 +790,7 @@ function renderTopBar(): string {
         : skillsTab === "plugins"
           ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("installPlugin", languagePref)}</button>`
           : `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.refresh} ${bi("盘点当前账号", "Audit Active Account")}</button>`;
-  } else if (sec === "discord") {
+  } else if (sec === "discord" || sec === "telegram") {
     primaryCta = `<button class="btn sm" id="btn-back-workspace" data-no-drag="1">${t("backWorkspace", languagePref)}</button>`;
   } else if (sec === "sync" || sec === "settings") {
     primaryCta = `<button class="btn sm" id="btn-back-workspace" data-no-drag="1">${t("backWorkspace", languagePref)}</button>`;
@@ -846,6 +846,15 @@ function renderTopBar(): string {
           ${ICO.messageCircle}
           <span>Discord</span>
           ${snapshot.discordState?.status === "connected" ? `<span class="nav-count">●</span>` : ""}
+        </button>`
+            : ""
+        }
+        ${
+          telegramPluginEnabled()
+            ? `<button class="nav-pill ${sec === "telegram" ? "active" : ""}" data-nav="telegram">
+          ${ICO.messageCircle}
+          <span>Telegram</span>
+          ${snapshot.telegramState?.status === "connected" ? `<span class="nav-count">●</span>` : ""}
         </button>`
             : ""
         }
@@ -1293,7 +1302,7 @@ function renderSidebar(): string {
           <span class="sidebar-nav-left">${ICO.sync}<span>${bi("跨号能力同步", "Skill & MCP Sync")}</span></span>
           <span class="badge muted">${sharedCapabilities.length}</span>
         </button>
-        <button class="sidebar-nav-item ${skillsTab === "plugins" && snapshot.activeSection !== "discord" ? "active" : ""}" data-sp-tab="plugins">
+        <button class="sidebar-nav-item ${skillsTab === "plugins" && snapshot.activeSection !== "discord" && snapshot.activeSection !== "telegram" ? "active" : ""}" data-sp-tab="plugins">
           <span class="sidebar-nav-left">${ICO.puzzle}<span>${bi("Muse 插件管理", "Plugins")}</span></span>
           <span class="badge muted">${enabledPlugins}/${snapshot.plugins.length}</span>
         </button>
@@ -1302,6 +1311,14 @@ function renderSidebar(): string {
             ? `<button class="sidebar-nav-item ${snapshot.activeSection === "discord" ? "active" : ""}" data-nav="discord">
           <span class="sidebar-nav-left">${ICO.messageCircle}<span>Discord</span></span>
           <span class="badge ${snapshot.discordState?.status === "connected" ? "ok" : "muted"}">${snapshot.discordState?.status || "disconnected"}</span>
+        </button>`
+            : ""
+        }
+        ${
+          telegramPluginEnabled()
+            ? `<button class="sidebar-nav-item ${snapshot.activeSection === "telegram" ? "active" : ""}" data-nav="telegram">
+          <span class="sidebar-nav-left">${ICO.messageCircle}<span>Telegram</span></span>
+          <span class="badge ${snapshot.telegramState?.status === "connected" ? "ok" : "muted"}">${snapshot.telegramState?.status || "disconnected"}</span>
         </button>`
             : ""
         }
@@ -1738,6 +1755,9 @@ interface DiscordFormState {
   notifyThresholdSecs: number;
   mappingsText: string;
   memberTokens: Record<string, string>;
+  reactionReceipts: boolean;
+  sensitiveApproval: boolean;
+  approverUserId: string;
 }
 
 let discordForm: DiscordFormState | null = null;
@@ -1763,6 +1783,9 @@ function syncDiscordForm(): DiscordFormState {
         .map((m) => `${m.channelId}|${m.memberAliases.join(",")}`)
         .join("\n"),
       memberTokens: {},
+      reactionReceipts: cfg?.reactionReceipts !== false,
+      sensitiveApproval: cfg?.sensitiveApproval !== false,
+      approverUserId: cfg?.approverUserId || "",
     };
   }
   return discordForm;
@@ -1849,13 +1872,21 @@ function renderDiscordStage(): string {
                 <input class="input" id="discord-notify-threshold" type="number" min="0" max="3600" style="width:76px;display:inline-block;padding:3px 7px" value="${form.notifyThresholdSecs}" /> seconds
               </label>
             </div>
+            <div class="field-row" style="gap:18px;flex-wrap:wrap;margin-top:6px">
+              <label class="hint-text"><input type="checkbox" id="discord-reactions" ${form.reactionReceipts ? "checked" : ""} /> Reaction receipts (⏳ working · ✅ done · ❌ error; bot needs Add Reactions)</label>
+              <label class="hint-text"><input type="checkbox" id="discord-sensitive-approval" ${form.sensitiveApproval ? "checked" : ""} /> Sensitive-action approval in Discord (delete / send / payment / credential / settings cards ask ✅ Setuju / ❌ Tolak here first, overriding auto-approve)</label>
+            </div>
+            <div class="field" style="margin-top:10px">
+              <label>Approver Discord user ID (only this user can press Setuju/Tolak)</label>
+              <input class="input" id="discord-approver-id" placeholder="e.g. 123456789012345678 (Developer Mode → right-click your profile → Copy User ID)" value="${esc(form.approverUserId)}" />
+            </div>
             <div class="field" style="margin-top:10px">
               <label>Multi-channel mappings (one per line: channelId|alias1,alias2 — empty aliases = all members)</label>
               <textarea class="textarea mono" id="discord-mappings" rows="3" placeholder="123456789012345678|mio,yer">${esc(form.mappingsText)}</textarea>
             </div>
             <div class="card-actions">
               <button class="btn primary" id="btn-discord-save">Save settings</button>
-              <span class="hint-text">Save first, then Connect. Bot needs Message Content Intent + View Channel, Send Messages, Read Message History, Manage Webhooks, Manage Roles.</span>
+              <span class="hint-text">Save first, then Connect. Bot needs Message Content Intent + View Channel, Send Messages, Read Message History, Manage Webhooks, Manage Roles, Add Reactions.</span>
             </div>
           </div>
           <div class="panel-card" style="padding:16px;margin-top:14px">
@@ -1888,6 +1919,9 @@ function readDiscordFormFromDom(): void {
   form.notifyOnComplete = Boolean((document.getElementById("discord-notify") as HTMLInputElement | null)?.checked);
   form.notifyThresholdSecs = Number(val("discord-notify-threshold") || 60);
   form.mappingsText = (document.getElementById("discord-mappings") as HTMLTextAreaElement | null)?.value || "";
+  form.reactionReceipts = Boolean((document.getElementById("discord-reactions") as HTMLInputElement | null)?.checked);
+  form.sensitiveApproval = Boolean((document.getElementById("discord-sensitive-approval") as HTMLInputElement | null)?.checked);
+  form.approverUserId = val("discord-approver-id");
   document.querySelectorAll<HTMLInputElement>("[data-discord-member-token]").forEach((el) => {
     form.memberTokens[el.dataset.discordMemberToken!] = el.value;
   });
@@ -1921,8 +1955,157 @@ async function saveDiscordForm(): Promise<void> {
     notifyThresholdSecs: form.notifyThresholdSecs,
     channelMappings,
     memberBotTokens: form.memberTokens,
+    reactionReceipts: form.reactionReceipts,
+    sensitiveApproval: form.sensitiveApproval,
+    approverUserId: form.approverUserId,
   });
   if (discordForm) discordForm.dirty = false;
+}
+
+
+// ------------------------------------------------------------------ Telegram Bridge
+
+interface TelegramFormState {
+  dirty: boolean;
+  botToken: string;
+  chatId: string;
+  groupId: string;
+  streaming: boolean;
+  notifyOnComplete: boolean;
+  notifyThresholdSecs: number;
+}
+
+let telegramForm: TelegramFormState | null = null;
+
+function telegramPluginEnabled(): boolean {
+  return Boolean(snapshot?.plugins.some((p) => p.id === "builtin-telegram-bridge" && p.enabled));
+}
+
+function syncTelegramForm(): TelegramFormState {
+  const cfg = snapshot?.telegramConfig;
+  if (!telegramForm || !telegramForm.dirty) {
+    telegramForm = {
+      dirty: false,
+      botToken: "",
+      chatId: cfg?.chatId || "",
+      groupId: cfg?.groupId || "",
+      streaming: cfg?.streaming !== false,
+      notifyOnComplete: cfg?.notifyOnComplete !== false,
+      notifyThresholdSecs: cfg?.notifyThresholdSecs ?? 60,
+    };
+  }
+  return telegramForm;
+}
+
+function renderTelegramStage(): string {
+  if (!snapshot) return `<main class="stage"></main>`;
+  const form = syncTelegramForm();
+  const cfg = snapshot.telegramConfig;
+  const st = snapshot.telegramState;
+  const status = st?.status || "disconnected";
+  const statusBadge =
+    status === "connected"
+      ? `<span class="badge ok">Connected${st?.botUsername ? ` as @${esc(st.botUsername)}` : ""}</span>`
+      : status === "connecting"
+        ? `<span class="badge warn">Connecting…</span>`
+        : `<span class="badge muted">Disconnected</span>`;
+  const groupOpts = snapshot.groupChats
+    .map(
+      (g) =>
+        `<option value="${esc(g.id)}" ${form.groupId === g.id ? "selected" : ""}>${esc(g.name)}</option>`
+    )
+    .join("");
+  const logText = (st?.log || []).slice(-60).join("\n");
+  return `
+    <main class="stage">
+      <div class="subbar">
+        <span class="subbar-title">${ICO.messageCircle} Telegram Bridge</span>
+        ${statusBadge}
+        <div class="spacer"></div>
+        ${
+          status === "connected" || status === "connecting"
+            ? `<button class="btn sm" id="btn-telegram-disconnect">Disconnect</button>`
+            : `<button class="btn sm primary" id="btn-telegram-connect">Connect</button>`
+        }
+      </div>
+      <div class="stage-body">
+        <div class="centered-canvas">
+          <div class="panel-card" style="padding:16px">
+            <div class="panel-card-title">Bot & chat</div>
+            <div class="panel-card-desc" style="margin-bottom:12px">
+              Create a bot with @BotFather, paste its token here, then send /start to your bot:
+              it replies with your Chat ID. Only that chat ID is accepted.
+              Mention members with @shortname, @semua for everyone.
+              Commands: !daftar · !kuota · !stop @member · !baru @member.
+              Token is stored encrypted on this device only.
+            </div>
+            <div class="field">
+              <label>Bot Token ${cfg?.hasBotToken ? "(saved)" : ""}</label>
+              <input class="input" id="telegram-bot-token" type="password" autocomplete="off"
+                placeholder="${cfg?.hasBotToken ? "•••••••• (leave empty to keep, __CLEAR__ to remove)" : "Paste bot token from @BotFather"}"
+                value="${esc(form.botToken)}" />
+            </div>
+            <div class="field-row" style="gap:12px;align-items:flex-end">
+              <div class="field" style="flex:1">
+                <label>Chat ID (only this chat is accepted)</label>
+                <input class="input" id="telegram-chat-id" placeholder="e.g. 123456789 or -1001234567890" value="${esc(form.chatId)}" />
+              </div>
+              <div class="field" style="flex:1">
+                <label>Group chat</label>
+                <select class="select" id="telegram-group-id">
+                  <option value="">Active / first group</option>
+                  ${groupOpts}
+                </select>
+              </div>
+            </div>
+            <div class="field-row" style="gap:18px;flex-wrap:wrap;margin-top:6px">
+              <label class="hint-text"><input type="checkbox" id="telegram-streaming" ${form.streaming ? "checked" : ""} /> Streaming replies (edit every ~2.5s)</label>
+              <label class="hint-text"><input type="checkbox" id="telegram-notify" ${form.notifyOnComplete ? "checked" : ""} /> Notify when done</label>
+              <label class="hint-text">after
+                <input class="input" id="telegram-notify-threshold" type="number" min="0" max="3600" style="width:76px;display:inline-block;padding:3px 7px" value="${form.notifyThresholdSecs}" /> seconds
+              </label>
+            </div>
+            <div class="card-actions">
+              <button class="btn primary" id="btn-telegram-save">Save settings</button>
+              <span class="hint-text">Save first, then Connect. For group chats, disable the bot's privacy mode in @BotFather (/setprivacy) so it can read mentions.</span>
+            </div>
+          </div>
+          <div class="panel-card" style="padding:16px;margin-top:14px">
+            <div class="panel-card-title">Status & log</div>
+            ${st?.error ? `<div class="notice-bar error" style="margin:8px 0">${esc(st.error)}</div>` : ""}
+            <pre class="discord-log">${esc(logText || "No log yet.")}</pre>
+          </div>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
+function readTelegramFormFromDom(): void {
+  const form = syncTelegramForm();
+  const val = (id: string) =>
+    (document.getElementById(id) as HTMLInputElement | null)?.value ?? "";
+  form.botToken = val("telegram-bot-token");
+  form.chatId = val("telegram-chat-id");
+  form.groupId = (document.getElementById("telegram-group-id") as HTMLSelectElement | null)?.value || "";
+  form.streaming = Boolean((document.getElementById("telegram-streaming") as HTMLInputElement | null)?.checked);
+  form.notifyOnComplete = Boolean((document.getElementById("telegram-notify") as HTMLInputElement | null)?.checked);
+  form.notifyThresholdSecs = Number(val("telegram-notify-threshold") || 60);
+  form.dirty = true;
+}
+
+async function saveTelegramForm(): Promise<void> {
+  readTelegramFormFromDom();
+  const form = syncTelegramForm();
+  await api.updateTelegramConfig({
+    botToken: form.botToken,
+    chatId: form.chatId,
+    groupId: form.groupId,
+    streaming: form.streaming,
+    notifyOnComplete: form.notifyOnComplete,
+    notifyThresholdSecs: form.notifyThresholdSecs,
+  });
+  if (telegramForm) telegramForm.dirty = false;
 }
 
 function renderSkillsPluginsStage(): string {
@@ -2154,6 +2337,7 @@ function renderSkillsPluginsStage(): string {
               pl.id === "builtin-custom-theme-css" ||
               pl.id === "builtin-quota-keepalive" ||
               pl.id === "builtin-discord-bridge" ||
+              pl.id === "builtin-telegram-bridge" ||
               !pl.builtin
                 ? `<button class="btn xs" data-config-plugin="${esc(pl.id)}">${ICO.sliders} Configure</button>`
                 : ""
@@ -3533,6 +3717,7 @@ function render(): void {
   else if (snapshot.activeSection === "groups") stageHtml = renderGroupStage();
   else if (snapshot.activeSection === "skills_plugins") stageHtml = renderSkillsPluginsStage();
   else if (snapshot.activeSection === "discord") stageHtml = renderDiscordStage();
+  else if (snapshot.activeSection === "telegram") stageHtml = renderTelegramStage();
   else if (snapshot.activeSection === "sync") stageHtml = renderSyncStage();
   else stageHtml = renderSettingsStage();
 
@@ -4674,6 +4859,10 @@ function bindEvents(): void {
         void runAction(() => api.setSection("discord"));
         return;
       }
+      if (pl.id === "builtin-telegram-bridge") {
+        void runAction(() => api.setSection("telegram"));
+        return;
+      }
       void openModal({
         kind: "plugin_config",
         pluginId: pl.id,
@@ -4728,11 +4917,34 @@ function bindEvents(): void {
   });
   document
     .querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
-      "#discord-bot-token,#discord-channel-id,#discord-group-id,#discord-streaming,#discord-notify,#discord-notify-threshold,#discord-mappings,[data-discord-member-token]"
+      "#discord-bot-token,#discord-channel-id,#discord-group-id,#discord-streaming,#discord-notify,#discord-notify-threshold,#discord-mappings,#discord-reactions,#discord-sensitive-approval,#discord-approver-id,[data-discord-member-token]"
     )
     .forEach((el) => {
       el.addEventListener("input", () => readDiscordFormFromDom());
       el.addEventListener("change", () => readDiscordFormFromDom());
+    });
+
+  document.getElementById("btn-telegram-save")?.addEventListener("click", () => {
+    void runAction(async () => {
+      await saveTelegramForm();
+    }, "Telegram Bridge settings saved");
+  });
+  document.getElementById("btn-telegram-connect")?.addEventListener("click", () => {
+    void runAction(async () => {
+      await saveTelegramForm();
+      await api.telegramConnect();
+    }, "Connecting to Telegram…");
+  });
+  document.getElementById("btn-telegram-disconnect")?.addEventListener("click", () => {
+    void runAction(() => api.telegramDisconnect(), "Telegram disconnected");
+  });
+  document
+    .querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+      "#telegram-bot-token,#telegram-chat-id,#telegram-group-id,#telegram-streaming,#telegram-notify,#telegram-notify-threshold"
+    )
+    .forEach((el) => {
+      el.addEventListener("input", () => readTelegramFormFromDom());
+      el.addEventListener("change", () => readTelegramFormFromDom());
     });
 
   const syncPassInp = document.getElementById("sync-passphrase") as HTMLInputElement | null;

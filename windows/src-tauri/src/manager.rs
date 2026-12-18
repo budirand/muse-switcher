@@ -7,8 +7,9 @@ use crate::crypto_backup::{
 };
 use crate::group_engine::{
   build_group_member_prompt, build_review_stage_instruction, evaluate_account_quota,
-  execute_local_cli_turn, execute_openai_api_turn, execute_plugin_webhook, parse_at_mentions,
-  split_mention_tasks, split_mention_tasks_by_markup, strip_ui_chrome,
+  execute_local_cli_turn, execute_openai_api_turn, execute_plugin_webhook,
+  extract_image_refs, parse_at_mentions, split_mention_tasks,
+  split_mention_tasks_by_markup, strip_image_markdown, strip_ui_chrome,
   parse_skill_markdown, scan_local_skills_directory, serialize_skill_markdown,
   slugify_skill_name, summarize_latest_round, validate_custom_plugin_manifest, AccountQuotaEval,
   EligibleMember,
@@ -105,6 +106,9 @@ pub struct PendingApproval {
   pub message_id: String,
   pub telegram_chat_id: String,
   pub telegram_message_id: i64,
+  /// Member key_id whose own Telegram bot posted the approval
+  /// buttons (None = main bot); edits must use the same bot.
+  pub telegram_bot_key: Option<String>,
   pub created_ms: i64,
 }
 
@@ -3907,6 +3911,7 @@ impl AppManager {
         sender: None,
         sender_name: "Me".into(),
         content: content.clone(),
+        images: Vec::new(),
         created_at_ms: ts,
         status: "done".into(),
         targets,
@@ -3959,6 +3964,7 @@ impl AppManager {
           sender: Some(m.key.clone()),
           sender_name: m.alias.clone(),
           content: String::new(),
+          images: Vec::new(),
           created_at_ms: ts + (idx as i64) + 1,
           status: "queued".into(),
           targets: vec![],
@@ -4071,6 +4077,156 @@ impl AppManager {
     } else {
       self.emit_snapshot(app).await;
     }
+  }
+
+
+  async fn set_msg_images(&self, app: &AppHandle, group_id: &str, msg_id: &str, images: Vec<String>) {
+    if images.is_empty() {
+      return;
+    }
+    {
+      let mut st = self.inner.lock().await;
+      if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        if let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) {
+          m.images = images;
+        }
+      }
+    }
+    self.persist_and_emit(app).await;
+  }
+
+  /// Save a data:image/...;base64,... URL under bridge-images/.
+  async fn save_data_url_image(&self, msg_id: &str, idx: usize, data_url: &str) -> Option<PathBuf> {
+    use base64::Engine;
+    let (meta, b64) = data_url.split_once(',')?;
+    if !meta.starts_with("data:image/") || !meta.contains("base64") {
+      return None;
+    }
+    let ext = if meta.contains("png") {
+      "png"
+    } else if meta.contains("gif") {
+      "gif"
+    } else if meta.contains("webp") {
+      "webp"
+    } else {
+      "jpg"
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+      return None;
+    }
+    let dir = {
+      let st = self.inner.lock().await;
+      st.user_data_dir.join("bridge-images")
+    };
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let dest = dir.join(format!("{msg_id}-{idx}.{ext}"));
+    tokio::fs::write(&dest, &bytes).await.ok()?;
+    Some(dest)
+  }
+
+  fn looks_like_image_file(path: &PathBuf) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    if bytes.len() < 12 || bytes.len() > 25 * 1024 * 1024 {
+      return false;
+    }
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF]) // jpeg
+      || bytes.starts_with(b"\x89PNG")
+      || bytes.starts_with(b"GIF8")
+      || (&bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+      || bytes.starts_with(b"BM")
+  }
+
+  /// Fetch an image URL inside the member's logged-in webview
+  /// (session cookies) and save it locally. Used when a direct
+  /// download fails because the URL needs auth.
+  async fn fetch_image_via_webview(
+    &self,
+    app: &AppHandle,
+    member: &EligibleMember,
+    msg_id: &str,
+    idx: usize,
+    url: &str,
+  ) -> Option<PathBuf> {
+    if member.key.kind != "muse" {
+      return None;
+    }
+    let label = {
+      let st = self.inner.lock().await;
+      st.warm_pool.get(&member.key.id).map(|e| e.webview_label.clone())?
+    };
+    let wv = app.get_webview(&label)?;
+    let url_json = serde_json::to_string(url).ok()?;
+    let start_js = format!(
+      "(()=>{{window.__museBridgeImages=window.__museBridgeImages||{{}};const u={url_json};if(!window.__museBridgeImages[u]){{window.__museBridgeImages[u]={{status:'pending'}};fetch(u,{{credentials:'include'}}).then(r=>{{if(!r.ok)throw new Error('http '+r.status);return r.blob();}}).then(b=>{{if(!b||b.size===0||b.size>8388608){{window.__museBridgeImages[u]={{status:'error'}};return;}}const rd=new FileReader();rd.onload=()=>{{window.__museBridgeImages[u]={{status:'done',data:String(rd.result||'')}};}};rd.onerror=()=>{{window.__museBridgeImages[u]={{status:'error'}};}};rd.readAsDataURL(b);}}).catch(()=>{{window.__museBridgeImages[u]={{status:'error'}};}});}}return JSON.stringify({{ok:true}});}})()"
+    );
+    let _ = Self::eval_json(&wv, &start_js).await?;
+    let poll_js = format!(
+      "JSON.stringify((window.__museBridgeImages&&window.__museBridgeImages[{url_json}])||{{status:'missing'}})"
+    );
+    for _ in 0..16 {
+      tokio::time::sleep(Duration::from_millis(500)).await;
+      let Some(v) = Self::eval_json(&wv, &poll_js).await else { continue };
+      match v.get("status").and_then(|x| x.as_str()).unwrap_or("") {
+        "done" => {
+          let data = v.get("data").and_then(|x| x.as_str()).unwrap_or("");
+          return self.save_data_url_image(msg_id, idx, data).await;
+        }
+        "error" => return None,
+        _ => {}
+      }
+    }
+    None
+  }
+
+  /// Turn reply image refs (local paths, data URLs, http URLs,
+  /// sandbox:// links) into local files bridges can upload.
+  async fn materialize_reply_images(
+    &self,
+    app: &AppHandle,
+    member: &EligibleMember,
+    msg_id: &str,
+    refs: &[String],
+  ) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (idx, r) in refs.iter().take(5).enumerate() {
+      let path = PathBuf::from(r);
+      if path.exists() && Self::looks_like_image_file(&path) {
+        out.push(path);
+        continue;
+      }
+      if r.starts_with("data:image/") {
+        if let Some(p) = self.save_data_url_image(msg_id, idx, r).await {
+          out.push(p);
+        }
+        continue;
+      }
+      if r.starts_with("http://") || r.starts_with("https://") {
+        let dir = {
+          let st = self.inner.lock().await;
+          st.user_data_dir.join("bridge-images")
+        };
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let dest = dir.join(format!("{msg_id}-{idx}.img"));
+        let direct = discord::download_attachment(r, &dest).await.ok()
+          .filter(|p| Self::looks_like_image_file(p));
+        if let Some(p) = direct {
+          out.push(p);
+          continue;
+        }
+        let _ = tokio::fs::remove_file(&dest).await;
+        if let Some(p) = self.fetch_image_via_webview(app, member, msg_id, idx, r).await {
+          out.push(p);
+        }
+        continue;
+      }
+      // sandbox:// and other schemes: only the webview might resolve
+      // them; try, but do not fail the reply if it cannot.
+      if let Some(p) = self.fetch_image_via_webview(app, member, msg_id, idx, r).await {
+        out.push(p);
+      }
+    }
+    out
   }
 
   async fn run_review_pipeline(
@@ -4272,6 +4428,8 @@ impl AppManager {
       };
       match res {
         Ok(reply) => {
+          let refs = extract_image_refs(&reply);
+          self.set_msg_images(app, group_id, msg_id, refs).await;
           self.update_msg(app, group_id, msg_id, Some("done"), Some(reply.clone()), Some(None), true).await;
           return Some(reply);
         }
@@ -4360,6 +4518,31 @@ impl AppManager {
         }
       } else if state == "done" {
         let final_txt = if !txt.is_empty() { txt } else { last_real };
+        // Inline images captured from the assistant DOM (data URLs /
+        // URLs) plus any image refs in the text itself.
+        let mut refs: Vec<String> = Vec::new();
+        if let Some(arr) = p.get("images").and_then(|v| v.as_array()) {
+          for item in arr {
+            if let Some(u) = item.as_str() {
+              if u.starts_with("data:image/") {
+                if let Some(path) = self
+                  .save_data_url_image(msg_id, refs.len(), u)
+                  .await
+                {
+                  refs.push(path.to_string_lossy().to_string());
+                }
+              } else if !u.is_empty() && !refs.iter().any(|x| x == u) {
+                refs.push(u.to_string());
+              }
+            }
+          }
+        }
+        for r in extract_image_refs(&final_txt) {
+          if !refs.iter().any(|x| x == &r) && refs.len() < 5 {
+            refs.push(r);
+          }
+        }
+        self.set_msg_images(app, group_id, msg_id, refs).await;
         self.update_msg(app, group_id, msg_id, Some("done"), Some(final_txt.clone()), Some(None), true).await;
         return Some(final_txt);
       } else {
@@ -5622,15 +5805,15 @@ impl AppManager {
     member: &EligibleMember,
     path: &PathBuf,
     caption: &str,
-  ) {
+  ) -> bool {
     let (main_token, member_tokens, _) = self.discord_tokens().await;
     if let Some(tok) = member_tokens.get(&member.key.key_id()) {
       if discord::upload_file_bot(tok, channel_id, path, caption).await.is_ok() {
-        return;
+        return true;
       }
     }
     if main_token.is_empty() {
-      return;
+      return false;
     }
     let avatar = {
       let st = self.inner.lock().await;
@@ -5649,10 +5832,12 @@ impl AppManager {
         .await
         .is_ok()
       {
-        return;
+        return true;
       }
     }
-    let _ = discord::upload_file_bot(&main_token, channel_id, path, caption).await;
+    discord::upload_file_bot(&main_token, channel_id, path, caption)
+      .await
+      .is_ok()
   }
 
   /// Watch one group job and mirror it to Discord (streaming edits,
@@ -5678,7 +5863,7 @@ impl AppManager {
     let mut last_sent = String::new();
     loop {
       tokio::time::sleep(Duration::from_millis(2500)).await;
-      let (status, raw_content, error) = {
+      let (status, raw_content, error, msg_images) = {
         let st = self.inner.lock().await;
         match st
           .store
@@ -5687,7 +5872,12 @@ impl AppManager {
           .find(|g| g.id == group_id)
           .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
         {
-          Some(m) => (m.status.clone(), m.content.clone(), m.error.clone()),
+          Some(m) => (
+            m.status.clone(),
+            m.content.clone(),
+            m.error.clone(),
+            m.images.clone(),
+          ),
           None => return false,
         }
       };
@@ -5712,12 +5902,52 @@ impl AppManager {
         }
         continue;
       }
-      // Final.
+      // Final. Inline images first (materialized to local files),
+      // so raw image markdown can be stripped from the text.
+      let mut sent_images = 0usize;
+      if status == "done" {
+        let mut refs = msg_images.clone();
+        for r in extract_image_refs(&content) {
+          if !refs.iter().any(|x| x == &r) && refs.len() < 5 {
+            refs.push(r);
+          }
+        }
+        if !refs.is_empty() {
+          let files = self
+            .materialize_reply_images(&app, &member, &msg_id, &refs)
+            .await;
+          for f in files.iter().take(5) {
+            let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            if size > 0 && size <= 25 * 1024 * 1024 {
+              if self
+                .discord_upload_as_member(
+                  &channel_id,
+                  &member,
+                  f,
+                  &format!("🖼️ from {}", member.alias),
+                )
+                .await
+              {
+                sent_images += 1;
+              }
+            }
+          }
+        }
+      }
       let final_text = if status == "done" {
-        if content.trim().is_empty() {
-          "(empty reply)".to_string()
+        let text = if sent_images > 0 {
+          strip_image_markdown(&content)
         } else {
           content.clone()
+        };
+        if text.trim().is_empty() {
+          if sent_images > 0 {
+            String::new()
+          } else {
+            "(empty reply)".to_string()
+          }
+        } else {
+          text
         }
       } else {
         format!(
@@ -5726,7 +5956,18 @@ impl AppManager {
           error.unwrap_or_else(|| status.clone())
         )
       };
-      let chunks = discord::chunk_text(&final_text, 1900);
+      let chunks = if final_text.trim().is_empty() {
+        Vec::new()
+      } else {
+        discord::chunk_text(&final_text, 1900)
+      };
+      if chunks.is_empty() {
+        if let Some((mid, via)) = &posted {
+          self
+            .discord_edit_as_member(&channel_id, &member, mid, via, "🖼️ (image sent above)")
+            .await;
+        }
+      }
       for (i, chunk) in chunks.iter().enumerate() {
         if i == 0 {
           if let Some((mid, via)) = &posted {
@@ -6258,22 +6499,101 @@ impl AppManager {
     self.emit_snapshot(app).await;
   }
 
-  pub async fn telegram_on_ready(&self, app: &AppHandle, bot_username: String) {
-    {
-      let mut st = self.inner.lock().await;
-      st.telegram_state.status = "connected".into();
-      st.telegram_state.bot_username = Some(bot_username.clone());
-      st.telegram_state.error = None;
+  pub async fn telegram_on_ready(
+    &self,
+    app: &AppHandle,
+    kind: telegram::TelegramBotKind,
+    bot_id: String,
+    bot_username: String,
+  ) {
+    match &kind {
+      telegram::TelegramBotKind::Main => {
+        self.telegram.lock().await.main_bot_user =
+          Some((bot_id, bot_username.clone()));
+        {
+          let mut st = self.inner.lock().await;
+          st.telegram_state.status = "connected".into();
+          st.telegram_state.bot_username = Some(bot_username.clone());
+          st.telegram_state.error = None;
+        }
+        self
+          .telegram_log(app, format!("Telegram bot connected as @{bot_username}"))
+          .await;
+      }
+      telegram::TelegramBotKind::Member(key_id) => {
+        self
+          .telegram
+          .lock()
+          .await
+          .member_bot_users
+          .insert(key_id.clone(), (bot_id, bot_username.clone()));
+        {
+          let mut st = self.inner.lock().await;
+          if st.telegram_state.status != "connected" {
+            st.telegram_state.status = "connected".into();
+          }
+          st.telegram_state
+            .member_bots
+            .insert(key_id.clone(), format!("@{bot_username}"));
+          // Persist @username so Configure shows the autocomplete
+          // handle and group dedup works on the next start.
+          st.store
+            .telegram_bridge
+            .member_bot_usernames
+            .insert(key_id.clone(), bot_username.clone());
+          save_store_atomic(&st.store, &st.store_path);
+        }
+        self
+          .telegram_log(
+            app,
+            format!("Telegram member bot {key_id} connected as @{bot_username}"),
+          )
+          .await;
+      }
     }
-    self.telegram_log(app, format!("Telegram bot connected as @{bot_username}")).await;
   }
 
   async fn telegram_token(&self) -> (String, PathBuf) {
+    let (main, _members, dir) = self.telegram_tokens().await;
+    (main, dir)
+  }
+
+  /// (main token, member key_id -> token, user data dir), decrypted.
+  async fn telegram_tokens(&self) -> (String, HashMap<String, String>, PathBuf) {
     let st = self.inner.lock().await;
     let dir = st.user_data_dir.clone();
-    let tok = discord::decrypt_token(&dir, &st.store.telegram_bridge.bot_token_enc)
+    let main = discord::decrypt_token(&dir, &st.store.telegram_bridge.bot_token_enc)
       .unwrap_or_default();
-    (tok, dir)
+    let mut members = HashMap::new();
+    for (k, enc) in &st.store.telegram_bridge.member_bot_tokens_enc {
+      if let Some(tok) = discord::decrypt_token(&dir, enc) {
+        if !tok.is_empty() {
+          members.insert(k.clone(), tok);
+        }
+      }
+    }
+    (main, members, dir)
+  }
+
+  /// Token to speak as a member: its own bot when configured, else
+  /// the main bot. Returns (token, used_own_bot).
+  async fn telegram_token_for_member(&self, member_key_id: &str) -> (String, bool) {
+    let (main, members, _dir) = self.telegram_tokens().await;
+    if let Some(tok) = members.get(member_key_id) {
+      return (tok.clone(), true);
+    }
+    (main, false)
+  }
+
+  /// Token of the bot a poll loop belongs to.
+  async fn telegram_token_for_kind(&self, kind: &telegram::TelegramBotKind) -> String {
+    let (main, members, _dir) = self.telegram_tokens().await;
+    match kind {
+      telegram::TelegramBotKind::Main => main,
+      telegram::TelegramBotKind::Member(key) => {
+        members.get(key).cloned().unwrap_or_default()
+      }
+    }
   }
 
   async fn telegram_update_config(&self, _app: &AppHandle, arg: &Value) -> Result<(), String> {
@@ -6306,6 +6626,18 @@ impl AppManager {
     if let Some(v) = arg.get("autoConnect").and_then(|v| v.as_bool()) {
       cfg.auto_connect = v;
     }
+    if let Some(obj) = arg.get("memberBotTokens").and_then(|v| v.as_object()) {
+      for (k, v) in obj {
+        let tok = v.as_str().unwrap_or("").trim();
+        if tok == "__CLEAR__" {
+          cfg.member_bot_tokens_enc.remove(k);
+          cfg.member_bot_usernames.remove(k);
+        } else if !tok.is_empty() {
+          cfg.member_bot_tokens_enc
+            .insert(k.clone(), discord::encrypt_token(&dir, tok));
+        }
+      }
+    }
     Ok(())
   }
 
@@ -6317,16 +6649,18 @@ impl AppManager {
     if !enabled {
       return Err("Enable the Telegram Bridge plugin first".into());
     }
-    let (token, _dir) = self.telegram_token().await;
-    if token.is_empty() {
+    let (main_token, member_tokens, _dir) = self.telegram_tokens().await;
+    if main_token.is_empty() && member_tokens.is_empty() {
       return Err("No Telegram bot token configured".into());
     }
     let generation = {
       let mut rt = self.telegram.lock().await;
       rt.generation += 1;
-      if let Some(t) = rt.task.take() {
+      for t in rt.tasks.drain(..) {
         t.abort();
       }
+      rt.member_bot_users.clear();
+      rt.main_bot_user = None;
       rt.generation
     };
     {
@@ -6339,13 +6673,26 @@ impl AppManager {
       save_store_atomic(&st.store, &st.store_path);
     }
     self.emit_snapshot(app).await;
-    let task = tokio::spawn(telegram::poll_loop(
-      Arc::clone(self),
-      app.clone(),
-      token,
-      generation,
-    ));
-    self.telegram.lock().await.task = Some(task);
+    let mut tasks = Vec::new();
+    if !main_token.is_empty() {
+      tasks.push(tokio::spawn(telegram::poll_loop(
+        Arc::clone(self),
+        app.clone(),
+        main_token,
+        telegram::TelegramBotKind::Main,
+        generation,
+      )));
+    }
+    for (key_id, tok) in member_tokens {
+      tasks.push(tokio::spawn(telegram::poll_loop(
+        Arc::clone(self),
+        app.clone(),
+        tok,
+        telegram::TelegramBotKind::Member(key_id),
+        generation,
+      )));
+    }
+    self.telegram.lock().await.tasks = tasks;
     self.telegram_log(app, "Connecting to Telegram (long polling)…".into()).await;
     Ok(())
   }
@@ -6354,14 +6701,17 @@ impl AppManager {
     {
       let mut rt = self.telegram.lock().await;
       rt.generation += 1;
-      if let Some(t) = rt.task.take() {
+      for t in rt.tasks.drain(..) {
         t.abort();
       }
+      rt.member_bot_users.clear();
+      rt.main_bot_user = None;
     }
     {
       let mut st = self.inner.lock().await;
       st.telegram_state.status = "disconnected".into();
       st.telegram_state.bot_username = None;
+      st.telegram_state.member_bots.clear();
       st.store.telegram_bridge.auto_connect = false;
       save_store_atomic(&st.store, &st.store_path);
     }
@@ -6385,11 +6735,15 @@ impl AppManager {
 
   async fn telegram_send_plain(&self, chat_id: &str, content: &str) {
     let (token, _) = self.telegram_token().await;
+    self.telegram_send_plain_with(&token, chat_id, content).await;
+  }
+
+  async fn telegram_send_plain_with(&self, token: &str, chat_id: &str, content: &str) {
     if token.is_empty() {
       return;
     }
     for chunk in discord::chunk_text(content, 4000) {
-      let _ = telegram::send_message(&token, chat_id, &chunk).await;
+      let _ = telegram::send_message(token, chat_id, &chunk).await;
     }
   }
 
@@ -6408,16 +6762,23 @@ impl AppManager {
       let c = &st.store.telegram_bridge;
       (c.streaming, c.notify_on_complete, c.notify_threshold_secs)
     };
-    let (token, _) = self.telegram_token().await;
+    // Prefer the member's own bot so replies in the same chat come
+    // from its real @username; fall back to the main bot.
+    let (token, own_bot) = self.telegram_token_for_member(&member.key.key_id()).await;
     if token.is_empty() {
       return false;
     }
-    let prefix = format!("@{}: ", member.alias);
+    // Own bot already identifies the sender; main bot needs prefix.
+    let prefix = if own_bot {
+      String::new()
+    } else {
+      format!("@{}: ", member.alias)
+    };
     let mut posted: Option<i64> = None;
     let mut last_sent = String::new();
     loop {
       tokio::time::sleep(Duration::from_millis(2500)).await;
-      let (status, raw_content, error) = {
+      let (status, raw_content, error, msg_images) = {
         let st = self.inner.lock().await;
         match st
           .store
@@ -6426,7 +6787,12 @@ impl AppManager {
           .find(|g| g.id == group_id)
           .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
         {
-          Some(m) => (m.status.clone(), m.content.clone(), m.error.clone()),
+          Some(m) => (
+            m.status.clone(),
+            m.content.clone(),
+            m.error.clone(),
+            m.images.clone(),
+          ),
           None => return false,
         }
       };
@@ -6451,16 +6817,64 @@ impl AppManager {
         }
         continue;
       }
+      // Inline images first via sendPhoto (fallback document), so
+      // raw image markdown can be stripped from the text reply.
+      let mut sent_images = 0usize;
+      if status == "done" {
+        let mut refs = msg_images.clone();
+        for r in extract_image_refs(&content) {
+          if !refs.iter().any(|x| x == &r) && refs.len() < 5 {
+            refs.push(r);
+          }
+        }
+        if !refs.is_empty() {
+          let files = self
+            .materialize_reply_images(&app, &member, &msg_id, &refs)
+            .await;
+          for f in files.iter().take(5) {
+            let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            if size == 0 || size > 50 * 1024 * 1024 {
+              continue;
+            }
+            let caption = format!("🖼️ from {}", member.alias);
+            let sent = telegram::send_photo(&token, &chat_id, f, &caption).await.is_ok()
+              || telegram::send_document(&token, &chat_id, f, &caption)
+                .await
+                .is_ok();
+            if sent {
+              sent_images += 1;
+            }
+          }
+        }
+      }
       let final_text = if status == "done" {
-        if content.trim().is_empty() {
-          "(empty reply)".to_string()
+        let text = if sent_images > 0 {
+          strip_image_markdown(&content)
         } else {
           content.clone()
+        };
+        if text.trim().is_empty() {
+          if sent_images > 0 {
+            String::new()
+          } else {
+            "(empty reply)".to_string()
+          }
+        } else {
+          text
         }
       } else {
         format!("⚠️ {} failed: {}", member.alias, error.unwrap_or_else(|| status.clone()))
       };
-      let chunks = discord::chunk_text(&final_text, 3950);
+      let chunks = if final_text.trim().is_empty() {
+        Vec::new()
+      } else {
+        discord::chunk_text(&final_text, 3950)
+      };
+      if chunks.is_empty() {
+        if let Some(mid) = posted {
+          let _ = telegram::edit_message(&token, &chat_id, mid, "🖼️ (image sent above)").await;
+        }
+      }
       for (i, chunk) in chunks.iter().enumerate() {
         let text = format!("{prefix}{chunk}");
         if i == 0 {
@@ -6498,15 +6912,24 @@ impl AppManager {
       }
       let elapsed = (now_ms() - started_ms) / 1000;
       if notify && elapsed >= threshold {
-        self.telegram_send_plain(&chat_id, &format!("✅ {} finished ({elapsed}s)", member.alias))
+        self
+          .telegram_send_plain_with(
+            &token,
+            &chat_id,
+            &format!("✅ {} finished ({elapsed}s)", member.alias),
+          )
           .await;
       }
-      let _ = app;
       return status == "done";
     }
   }
 
-  pub async fn telegram_on_message(self: &Arc<Self>, app: &AppHandle, data: Value) {
+  pub async fn telegram_on_message(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    data: Value,
+    kind: telegram::TelegramBotKind,
+  ) {
     let chat_id = data
       .get("chat")
       .and_then(|c| c.get("id"))
@@ -6520,6 +6943,17 @@ impl AppManager {
     if from.get("is_bot").and_then(|b| b.as_bool()).unwrap_or(false) {
       return;
     }
+    let chat_type = data
+      .get("chat")
+      .and_then(|c| c.get("type"))
+      .and_then(|t| t.as_str())
+      .unwrap_or_default()
+      .to_string();
+    let from_id = from
+      .get("id")
+      .and_then(|i| i.as_i64())
+      .map(|i| i.to_string())
+      .unwrap_or_default();
     let requester_name = from
       .get("first_name")
       .and_then(|u| u.as_str())
@@ -6534,13 +6968,28 @@ impl AppManager {
       .trim()
       .to_string();
 
-    let (cfg_chat, group) = {
+    // Token of the bot that received this message: replies,
+    // reactions, and attachment downloads use the same bot.
+    let origin_token = self.telegram_token_for_kind(&kind).await;
+    let member_key: Option<String> = match &kind {
+      telegram::TelegramBotKind::Member(key) => Some(key.clone()),
+      telegram::TelegramBotKind::Main => None,
+    };
+    let (cfg_chat, group, mut bot_usernames) = {
       let st = self.inner.lock().await;
       if !st.store.plugins.iter().any(|p| p.id == "builtin-telegram-bridge" && p.enabled) {
         return;
       }
-      (st.store.telegram_bridge.chat_id.clone(), Self::telegram_group_locked(&st))
+      (
+        st.store.telegram_bridge.chat_id.clone(),
+        Self::telegram_group_locked(&st),
+        st.store.telegram_bridge.member_bot_usernames.clone(),
+      )
     };
+    // Runtime usernames (fresh from getMe) win over persisted ones.
+    for (key, (_id, username)) in self.telegram.lock().await.member_bot_users.clone() {
+      bot_usernames.insert(key, username);
+    }
     // Access control: only the configured chat ID is accepted.
     if cfg_chat.is_empty() {
       self.telegram_log(
@@ -6549,7 +6998,8 @@ impl AppManager {
       )
       .await;
       if text.starts_with("/start") {
-        self.telegram_send_plain(
+        self.telegram_send_plain_with(
+          &origin_token,
           &chat_id,
           &format!("Halo {requester_name}! Chat ID kamu: {chat_id}\nMasukkan ID ini di Muse Switcher → Extensions → Plugins → Telegram Bridge → Configure → Chat ID, lalu Save."),
         )
@@ -6557,13 +7007,19 @@ impl AppManager {
       }
       return;
     }
-    if chat_id != cfg_chat {
+    // Configured chat ID is the access control. A private chat with
+    // a member bot has chat_id == your user id, so it is accepted
+    // when that matches the configured ID; a configured group ID
+    // accepts that group (member bots act there on @username).
+    let chat_accepted =
+      chat_id == cfg_chat || (chat_type == "private" && from_id == cfg_chat);
+    if !chat_accepted {
       self.telegram_log(app, format!("Ignored Telegram message from unconfigured chat {chat_id}"))
         .await;
       return;
     }
     let Some(group) = group else {
-      self.telegram_send_plain(&chat_id, "No group chat exists in Muse Switcher yet.").await;
+      self.telegram_send_plain_with(&origin_token, &chat_id, "No group chat exists in Muse Switcher yet.").await;
       return;
     };
     let eligible = {
@@ -6571,16 +7027,85 @@ impl AppManager {
       Self::eligible_members_locked(&st, &group)
     };
     if eligible.is_empty() {
-      self.telegram_send_plain(&chat_id, "No eligible Muse members in this group.").await;
+      self.telegram_send_plain_with(&origin_token, &chat_id, "No eligible Muse members in this group.").await;
       return;
     }
 
+    let self_member: Option<EligibleMember> = member_key.as_ref().and_then(|key| {
+      eligible.iter().find(|e| &e.key.key_id() == key).cloned()
+    });
+    if member_key.is_some() && self_member.is_none() {
+      self
+        .telegram_log(
+          app,
+          format!(
+            "Telegram {} is not a member of group {}; ignored",
+            kind.label(),
+            group.name
+          ),
+        )
+        .await;
+      return;
+    }
+    // Group dedup: main + member bots in one group all see the same
+    // message. @alias/@semua mentions are owned by the main bot
+    // (split tasks); a bare @member_bot_username mention is owned by
+    // that member bot; plain group messages are owned by main.
+    // Member bots otherwise act in their private chat.
+    let lower_text = text.to_lowercase();
+    let mentioned_bot_keys: Vec<String> = bot_usernames
+      .iter()
+      .filter(|(_k, username)| {
+        !username.is_empty()
+          && lower_text.contains(&format!("@{}", username.to_lowercase()))
+      })
+      .map(|(k, _u)| k.clone())
+      .collect();
+    let alias_parsed = parse_at_mentions(&text, &eligible);
+    let has_alias_mention = alias_parsed.mention_all || !alias_parsed.keys.is_empty();
+    if chat_type != "private" {
+      match &kind {
+        telegram::TelegramBotKind::Main => {
+          if !mentioned_bot_keys.is_empty() && !has_alias_mention {
+            return; // the mentioned member bot owns this message
+          }
+        }
+        telegram::TelegramBotKind::Member(key) => {
+          if !mentioned_bot_keys.contains(key) || has_alias_mention {
+            return; // main bot (or another member bot) owns it
+          }
+        }
+      }
+    }
+
     let mut dispatch_text = text.clone();
+    // Strip this bot's own @username so the task text stays clean.
+    if let Some(key) = &member_key {
+      if let Some(username) = bot_usernames.get(key) {
+        let needle = format!("@{username}");
+        let mut cleaned = String::new();
+        let mut rest = dispatch_text.as_str();
+        loop {
+          let lower_rest = rest.to_lowercase();
+          match lower_rest.find(&needle.to_lowercase()) {
+            Some(pos) => {
+              cleaned.push_str(&rest[..pos]);
+              rest = &rest[pos + needle.len()..];
+            }
+            None => {
+              cleaned.push_str(rest);
+              break;
+            }
+          }
+        }
+        dispatch_text = cleaned.trim().to_string();
+      }
+    }
     let mut workflow_override: Option<String> = None;
     let mut force_all = false;
     // Commands: !daftar / /daftar etc. (strip @botname suffix).
-    let cmd_text = text.trim_start_matches(['!', '/']).to_string();
-    let is_command = text.starts_with('!') || text.starts_with('/');
+    let cmd_text = dispatch_text.trim_start_matches(['!', '/']).to_string();
+    let is_command = dispatch_text.starts_with('!') || dispatch_text.starts_with('/');
     if is_command {
       let mut parts = cmd_text.splitn(2, char::is_whitespace);
       let name_raw = parts.next().unwrap_or("").to_lowercase();
@@ -6602,7 +7127,8 @@ impl AppManager {
       };
       match name.as_str() {
         "start" | "help" => {
-          self.telegram_send_plain(
+          self.telegram_send_plain_with(
+            &origin_token,
             &chat_id,
             "Commands: /daftar · /kuota (/quota) · /stop @member · /baru @member\nModes: /parallel <topik> · /review <topik> · /a2a <topik> · /semua <pesan>\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
           )
@@ -6610,9 +7136,14 @@ impl AppManager {
           return;
         }
         "daftar" | "members" | "list" => {
-          let lines: Vec<String> =
-            eligible.iter().map(|e| format!("• @{} ({})", e.alias, e.key.kind)).collect();
-          self.telegram_send_plain(&chat_id, &format!("Members in {}:\n{}", group.name, lines.join("\n")))
+          let lines: Vec<String> = eligible
+            .iter()
+            .map(|e| match bot_usernames.get(&e.key.key_id()) {
+              Some(username) => format!("• @{} (@{username})", e.alias),
+              None => format!("• @{} ({})", e.alias, e.key.kind),
+            })
+            .collect();
+          self.telegram_send_plain_with(&origin_token, &chat_id, &format!("Members in {}:\n{}", group.name, lines.join("\n")))
             .await;
           return;
         }
@@ -6637,20 +7168,20 @@ impl AppManager {
               })
               .collect::<Vec<_>>()
           };
-          self.telegram_send_plain(&chat_id, &format!("Quota:\n{}", lines.join("\n"))).await;
+          self.telegram_send_plain_with(&origin_token, &chat_id, &format!("Quota:\n{}", lines.join("\n"))).await;
           return;
         }
         "stop" => {
-          if let Some(m) = find_member(&rest) {
+          if let Some(m) = find_member(&rest).or_else(|| self_member.clone()) {
             self.inner.lock().await.discord_stop_members.insert(m.key.key_id());
-            self.telegram_send_plain(&chat_id, &format!("⏹ Stopping @{}…", m.alias)).await;
+            self.telegram_send_plain_with(&origin_token, &chat_id, &format!("⏹ Stopping @{}…", m.alias)).await;
           } else {
-            self.telegram_send_plain(&chat_id, "Usage: !stop @member").await;
+            self.telegram_send_plain_with(&origin_token, &chat_id, "Usage: !stop @member").await;
           }
           return;
         }
         "baru" | "new" | "newchat" => {
-          if let Some(m) = find_member(&rest) {
+          if let Some(m) = find_member(&rest).or_else(|| self_member.clone()) {
             if m.key.kind == "muse" {
               if let Ok(label) = self.ensure_account_view(app, &m.key.id, false).await {
                 if let Some(wv) = app.get_webview(&label) {
@@ -6663,16 +7194,16 @@ impl AppManager {
               }
               st.group_context_synced.retain(|k, _| !k.ends_with(&m.key.key_id()));
             }
-            self.telegram_send_plain(&chat_id, &format!("🆕 New chat started for @{}", m.alias))
+            self.telegram_send_plain_with(&origin_token, &chat_id, &format!("🆕 New chat started for @{}", m.alias))
               .await;
           } else {
-            self.telegram_send_plain(&chat_id, "Usage: !baru @member").await;
+            self.telegram_send_plain_with(&origin_token, &chat_id, "Usage: !baru @member").await;
           }
           return;
         }
         "parallel" | "review" | "a2a" | "semua" => {
           if rest.is_empty() {
-            self.telegram_send_plain(&chat_id, &format!("Usage: /{name} <topik>")).await;
+            self.telegram_send_plain_with(&origin_token, &chat_id, &format!("Usage: /{name} <topik>")).await;
             return;
           }
           workflow_override = Some(match name.as_str() {
@@ -6691,7 +7222,7 @@ impl AppManager {
 
     // Attachments: photo (largest) / document.
     let mut attachment_note = String::new();
-    let (token, _) = self.telegram_token().await;
+    let token = origin_token.clone();
     let mut file_refs: Vec<(String, String)> = Vec::new(); // (file_id, filename)
     if let Some(photos) = data.get("photo").and_then(|p| p.as_array()) {
       if let Some(best) = photos.last() {
@@ -6736,8 +7267,28 @@ impl AppManager {
       return;
     }
     let parsed = parse_at_mentions(&dispatch_text, &eligible);
+    let mut split_by_mention = true;
     let target_members = if parsed.mention_all || force_all {
       Some(eligible.iter().map(|e| e.key.clone()).collect())
+    } else if workflow_override.is_some() {
+      // Collaboration modes: mentioned members (this bot's member
+      // always included), or everyone when nobody is mentioned.
+      if parsed.keys.is_empty() {
+        Some(eligible.iter().map(|e| e.key.clone()).collect())
+      } else {
+        let mut keys = parsed.keys.clone();
+        if let Some(me) = &self_member {
+          if !keys.contains(&me.key) {
+            keys.push(me.key.clone());
+          }
+        }
+        Some(keys)
+      }
+    } else if let Some(me) = &self_member {
+      // Plain message to a member bot: only that member answers,
+      // @mentions of others stay plain task text (no split).
+      split_by_mention = false;
+      Some(vec![me.key.clone()])
     } else if !parsed.keys.is_empty() {
       Some(parsed.keys.clone())
     } else {
@@ -6751,14 +7302,18 @@ impl AppManager {
     let started_ms = now_ms();
     self.telegram_log(
       app,
-      format!("Telegram message from {requester_name}: {}", prompt.chars().take(120).collect::<String>()),
+      format!(
+        "Telegram message via {} from {requester_name}: {}",
+        kind.label(),
+        prompt.chars().take(120).collect::<String>()
+      ),
     )
     .await;
     if telegram_message_id != 0 && !token.is_empty() {
       let _ = telegram::set_message_reaction(&token, &chat_id, telegram_message_id, "⏳").await;
     }
     match self
-      .send_group_message_jobs(app, group.id.clone(), prompt, target_members, None, true, authoritative, None, workflow_override)
+      .send_group_message_jobs(app, group.id.clone(), prompt, target_members, None, split_by_mention, authoritative, None, workflow_override)
       .await
     {
       Ok((_snap, jobs)) => {
@@ -6776,6 +7331,7 @@ impl AppManager {
         if telegram_message_id != 0 {
           let mgr = Arc::clone(self);
           let ch = chat_id.clone();
+          let reaction_token = origin_token.clone();
           tokio::spawn(async move {
             let mut all_ok = true;
             for h in handles {
@@ -6784,10 +7340,9 @@ impl AppManager {
                 _ => all_ok = false,
               }
             }
-            let (token, _) = mgr.telegram_token().await;
-            if !token.is_empty() {
+            if !reaction_token.is_empty() {
               let _ = telegram::set_message_reaction(
-                &token,
+                &reaction_token,
                 &ch,
                 telegram_message_id,
                 if all_ok { "✅" } else { "❌" },
@@ -6801,7 +7356,7 @@ impl AppManager {
         if telegram_message_id != 0 && !token.is_empty() {
           let _ = telegram::set_message_reaction(&token, &chat_id, telegram_message_id, "❌").await;
         }
-        self.telegram_send_plain(&chat_id, &format!("⚠️ {e}")).await;
+        self.telegram_send_plain_with(&origin_token, &chat_id, &format!("⚠️ {e}")).await;
       }
     }
   }
@@ -6823,9 +7378,11 @@ impl AppManager {
       )
     };
     let (main_token, _, _) = self.discord_tokens().await;
-    let (tg_token, _) = self.telegram_token().await;
+    let (tg_main_token, tg_member_tokens, _) = self.telegram_tokens().await;
     let discord_ready = enabled && !approver.is_empty() && !channel_id.is_empty() && !main_token.is_empty();
-    let telegram_ready = tg_enabled && !tg_chat_id.is_empty() && !tg_token.is_empty();
+    let telegram_ready = tg_enabled
+      && !tg_chat_id.is_empty()
+      && (!tg_main_token.is_empty() || !tg_member_tokens.is_empty());
     if !discord_ready && !telegram_ready {
       return;
     }
@@ -6882,7 +7439,14 @@ impl AppManager {
           "🛑 Persetujuan tindakan sensitif ({category})\nAkun: @{alias}\n{}\nTekan ✅ Setuju atau ❌ Tolak (kedaluwarsa 5 menit).",
           summary.chars().take(600).collect::<String>()
         );
-        let telegram_post = if telegram_ready {
+        // Prefer the account's own Telegram bot for its approval
+        // buttons; the callback then arrives on that bot's poll loop.
+        let tg_bot_key = format!("muse:{account_id}");
+        let (tg_token, tg_own_bot) = match tg_member_tokens.get(&tg_bot_key) {
+          Some(tok) => (tok.clone(), true),
+          None => (tg_main_token.clone(), false),
+        };
+        let telegram_post = if telegram_ready && !tg_token.is_empty() {
           telegram::send_approval_message(&tg_token, &tg_chat_id, &tg_content, &approval_id).await
         } else {
           Err("telegram approval not configured".into())
@@ -6906,6 +7470,7 @@ impl AppManager {
               message_id: message_id.clone(),
               telegram_chat_id: tg_chat_id.clone(),
               telegram_message_id,
+              telegram_bot_key: if tg_own_bot { Some(tg_bot_key.clone()) } else { None },
               created_ms: now_ms(),
             },
           );
@@ -6968,7 +7533,12 @@ impl AppManager {
         .await;
     }
     if p.telegram_message_id != 0 && !p.telegram_chat_id.is_empty() {
-      let (tg_token, _) = self.telegram_token().await;
+      // Edit with the bot that posted the buttons.
+      let (tg_main, tg_members, _) = self.telegram_tokens().await;
+      let tg_token = match &p.telegram_bot_key {
+        Some(key) => tg_members.get(key).cloned().unwrap_or_default(),
+        None => tg_main,
+      };
       if !tg_token.is_empty() {
         let content = format!(
           "🛑 Persetujuan tindakan sensitif ({})\n{}\n{verdict} oleh {decided_by}{}",
@@ -7092,7 +7662,12 @@ impl AppManager {
   }
 
 
-  pub async fn telegram_on_callback(self: &Arc<Self>, app: &AppHandle, data: Value) {
+  pub async fn telegram_on_callback(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    data: Value,
+    kind: telegram::TelegramBotKind,
+  ) {
     let callback_id = data.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string();
     let callback_data = data.get("data").and_then(|d| d.as_str()).unwrap_or_default().to_string();
     let (approve, approval_id) = if let Some(id) = callback_data.strip_prefix("muse-approve:") {
@@ -7115,7 +7690,8 @@ impl AppManager {
       let st = self.inner.lock().await;
       st.store.telegram_bridge.chat_id.clone()
     };
-    let (tg_token, _) = self.telegram_token().await;
+    // Answer via the bot whose buttons were pressed.
+    let tg_token = self.telegram_token_for_kind(&kind).await;
     // Approver = configured chat/user id. In a private chat from_id ==
     // chat_id == configured id; group chats require from_id to match
     // the configured id (set Chat ID to your user id to approve there,

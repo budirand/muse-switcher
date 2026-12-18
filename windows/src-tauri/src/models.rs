@@ -216,6 +216,11 @@ pub struct GroupChatMessage {
   pub sender_name: String,
   #[serde(default)]
   pub content: String,
+  /// Inline reply images captured from the assistant DOM / reply
+  /// text: local file paths (materialized) or remote URLs. Bridges
+  /// send these as photos/attachments.
+  #[serde(default)]
+  pub images: Vec<String>,
   #[serde(default = "now_ms")]
   pub created_at_ms: i64,
   #[serde(default = "default_done")]
@@ -803,6 +808,15 @@ pub struct TelegramBridgeConfig {
   pub notify_threshold_secs: i64,
   #[serde(default)]
   pub auto_connect: bool,
+  /// member key_id ("muse:<accountId>") -> encrypted bot token.
+  /// Each member bot is a real Telegram bot, so @username mentions
+  /// autocomplete in Telegram clients.
+  #[serde(default)]
+  pub member_bot_tokens_enc: HashMap<String, String>,
+  /// member key_id -> bot @username learned from getMe (persisted so
+  /// group dedup works before the member bot finishes connecting).
+  #[serde(default)]
+  pub member_bot_usernames: HashMap<String, String>,
 }
 
 impl Default for TelegramBridgeConfig {
@@ -815,6 +829,8 @@ impl Default for TelegramBridgeConfig {
       notify_on_complete: true,
       notify_threshold_secs: 60,
       auto_connect: false,
+      member_bot_tokens_enc: HashMap::new(),
+      member_bot_usernames: HashMap::new(),
     }
   }
 }
@@ -829,6 +845,8 @@ pub struct TelegramBridgeConfigView {
   pub notify_on_complete: bool,
   pub notify_threshold_secs: i64,
   pub auto_connect: bool,
+  pub member_bot_token_keys: Vec<String>,
+  pub member_bot_usernames: HashMap<String, String>,
 }
 
 impl TelegramBridgeConfig {
@@ -841,6 +859,8 @@ impl TelegramBridgeConfig {
       notify_on_complete: self.notify_on_complete,
       notify_threshold_secs: self.notify_threshold_secs,
       auto_connect: self.auto_connect,
+      member_bot_token_keys: self.member_bot_tokens_enc.keys().cloned().collect(),
+      member_bot_usernames: self.member_bot_usernames.clone(),
     }
   }
 }
@@ -850,13 +870,22 @@ impl TelegramBridgeConfig {
 pub struct TelegramBridgeState {
   pub status: String,
   pub bot_username: Option<String>,
+  /// member key_id -> "@username" / status of its own bot.
+  #[serde(default)]
+  pub member_bots: HashMap<String, String>,
   pub log: Vec<String>,
   pub error: Option<String>,
 }
 
 impl Default for TelegramBridgeState {
   fn default() -> Self {
-    Self { status: "disconnected".into(), bot_username: None, log: Vec::new(), error: None }
+    Self {
+      status: "disconnected".into(),
+      bot_username: None,
+      member_bots: HashMap::new(),
+      log: Vec::new(),
+      error: None,
+    }
   }
 }
 
@@ -1312,7 +1341,7 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       id: "builtin-telegram-bridge".into(),
       name: "Telegram Bridge".into(),
       version: "1.0.0".into(),
-      description: "Connect a Telegram bot to your Muse group chat. Mention members with @shortname, split tasks per mention, stream replies, control with !commands. Only your configured chat ID is accepted.".into(),
+      description: "Connect a Telegram bot to your Muse group chat. Mention members with @shortname, split tasks per mention, stream replies, control with !commands, optional separate bot per Muse for real @username mentions. Only your configured chat ID is accepted.".into(),
       author: "Muse Switcher".into(),
       builtin: true,
       enabled: false,

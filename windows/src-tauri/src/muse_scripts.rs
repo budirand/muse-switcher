@@ -1980,6 +1980,85 @@ pub fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_tex
         const composerBar = resolveComposerBar(composer, chatCol);
         const colRect = chatCol.getBoundingClientRect();
 
+
+        // Inline reply images (generated pictures are <img> in the
+        // assistant DOM, not downloads). Capture new large images
+        // after the user turn; http/blob sources are fetched with
+        // session cookies into a data URL cache (async, polled), so
+        // bridges can upload the bytes even when the URL needs auth.
+        const extractReplyImages = () => {
+          const out = [];
+          let pending = false;
+          job.imageCache = job.imageCache || {};
+          job.imageFetchAt = job.imageFetchAt || {};
+          const pushUnique = (v) => { if (v && !out.includes(v) && out.length < 5) out.push(v); };
+          const startFetch = (src) => {
+            if (job.imageCache[src] !== undefined) return;
+            if (job.imageFetchAt[src]) { pending = true; return; }
+            job.imageFetchAt[src] = Date.now();
+            pending = true;
+            fetch(src, { credentials: 'include' })
+              .then((r) => { if (!r.ok) throw new Error('http ' + r.status); return r.blob(); })
+              .then((blob) => {
+                if (!blob || blob.size === 0 || blob.size > 8 * 1024 * 1024) { job.imageCache[src] = ''; return; }
+                const reader = new FileReader();
+                reader.onload = () => { job.imageCache[src] = String(reader.result || ''); };
+                reader.onerror = () => { job.imageCache[src] = ''; };
+                reader.readAsDataURL(blob);
+              })
+              .catch(() => { job.imageCache[src] = ''; });
+          };
+          const canvasDataUrl = (img) => {
+            try {
+              const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
+              if (!nw || !nh) return '';
+              const scale = Math.min(1, 1600 / Math.max(nw, nh));
+              const canvas = document.createElement('canvas');
+              canvas.width = Math.max(1, Math.round(nw * scale));
+              canvas.height = Math.max(1, Math.round(nh * scale));
+              canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+              const url = canvas.toDataURL('image/jpeg', 0.88);
+              return url && url.length < 10000000 ? url : '';
+            } catch (_) { return ''; }
+          };
+          try {
+            for (const img of searchRoot.querySelectorAll('img')) {
+              if (out.length >= 5) break;
+              if (isBaselineNode(img) || isExcluded(img)) continue;
+              if (userTurnBox && (userTurnBox.compareDocumentPosition(img) & 4) === 0) continue;
+              const src = img.currentSrc || img.src || '';
+              if (!src) continue;
+              const r = img.getBoundingClientRect();
+              const nw = img.naturalWidth || r.width || 0;
+              const nh = img.naturalHeight || r.height || 0;
+              if (Math.max(r.width, nw) < 72 || Math.max(r.height, nh) < 56) continue;
+              if (src.startsWith('data:image/')) {
+                if (src.length < 10000000) pushUnique(src);
+              } else if (src.startsWith('blob:') || src.startsWith('http')) {
+                const cached = job.imageCache[src];
+                if (cached) pushUnique(cached);
+                else if (cached === undefined) {
+                  const viaCanvas = src.startsWith('blob:') ? canvasDataUrl(img) : '';
+                  if (viaCanvas) { job.imageCache[src] = viaCanvas; pushUnique(viaCanvas); }
+                  else startFetch(src);
+                }
+                // cached === '' means fetch failed: fall back to the
+                // raw URL so the bridge can try downloading it.
+                if (job.imageCache[src] === '' && src.startsWith('http')) pushUnique(src);
+              }
+            }
+            // Image file links (sandbox:// / direct image anchors).
+            for (const a of searchRoot.querySelectorAll('a[href]')) {
+              if (out.length >= 5) break;
+              if (isBaselineNode(a) || isExcluded(a)) continue;
+              if (userTurnBox && (userTurnBox.compareDocumentPosition(a) & 4) === 0) continue;
+              const href = a.href || '';
+              if (href.startsWith('sandbox://') || /\.(png|jpe?g|gif|webp|bmp)(\?|#|$)/i.test(href)) pushUnique(href);
+            }
+          } catch (_) {}
+          return { images: out, pending };
+        };
+
         const adapterAsst = Array.isArray(adapter.assistantMessageSelectors) ? adapter.assistantMessageSelectors.filter(Boolean) : [];
         const baseMsgSelector = '[data-message-author-role], [data-role], [data-testid="message-bubble"], [data-testid="message-text"], [data-testid*="assistant" i], [data-testid*="response" i], [data-testid*="turn" i], article, [class*="markdown" i], [class*="prose" i]';
         const msgSelector = adapterAsst.length ? adapterAsst.join(', ') + ', ' + baseMsgSelector : baseMsgSelector;
@@ -2795,34 +2874,48 @@ pub fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str, member_ali
           job.lastText = candidateText;
           job.lastChangedAt = now;
         }
+        const replyImages = stillUnsent ? { images: [], pending: false } : extractReplyImages();
+        const imagesKey = replyImages.images.join('|');
+        if (imagesKey !== (job.lastImagesKey || '')) {
+          job.lastImagesKey = imagesKey;
+          job.lastImages = replyImages.images;
+          if (replyImages.images.length > 0) job.lastChangedAt = now;
+        }
+        if (replyImages.pending && !job.imagePendingSince) job.imagePendingSince = now;
+        if (!replyImages.pending) job.imagePendingSince = 0;
+        const imagePendingTooLong = Boolean(job.imagePendingSince && (now - job.imagePendingSince) > 10000);
 
         const stableMs = now - (job.lastChangedAt || job.startedAt);
         const elapsedMs = now - job.startedAt;
         const recentDomMut = Boolean(job.lastDomMutAt && (now - job.lastDomMutAt) < (isAsyncAgent ? 2500 : 1200));
         const effectiveGenerating = isGenerating || recentDomMut;
 
-        if (job.lastText) {
+        if (job.lastText || (job.lastImages && job.lastImages.length > 0)) {
           const trimmedLines = job.lastText.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
           const lastLine = trimmedLines.length ? trimmedLines[trimmedLines.length - 1] : '';
           const looksIncomplete =
             (job.lastText.length < 24 && !/[。！？.!?]$/.test(job.lastText))
             || /(?:[:：\-—*•]|^(?:#{1,6}\s+|\d+[.、]\s*)[^\n。！？.!?]{1,28})$/.test(lastLine);
-          const neededStableMs = isAsyncAgent
-            ? (looksIncomplete ? 9000 : (job.lastText.length < 40 ? 6000 : 4500))
-            : (looksIncomplete ? 3600 : (job.lastText.length < 24 ? 1800 : 1400));
+          const neededStableMs = !job.lastText
+            ? 2500
+            : isAsyncAgent
+              ? (looksIncomplete ? 9000 : (job.lastText.length < 40 ? 6000 : 4500))
+              : (looksIncomplete ? 3600 : (job.lastText.length < 24 ? 1800 : 1400));
           const quietFallbackMs = Math.max(neededStableMs + 1500, isAsyncAgent ? 7500 : 4200);
           const noDomFallbackMs = Math.max(neededStableMs + 2000, isAsyncAgent ? 9000 : 4800);
           const hardStableCapMs = isAsyncAgent ? 30000 : 22000;
           if (
+            (!replyImages.pending || imagePendingTooLong) && (
             (!effectiveGenerating && stableMs >= neededStableMs)
             || (!isGenerating && stableMs >= quietFallbackMs)
             || (!domGenerating && !recentDomMut && stableMs >= noDomFallbackMs)
-            || stableMs >= hardStableCapMs
+            || stableMs >= hardStableCapMs)
           ) {
+            const doneImages = job.lastImages || [];
             cleanupJob();
-            return JSON.stringify({ state: 'done', text: job.lastText, error: '' });
+            return JSON.stringify({ state: 'done', text: job.lastText || '', images: doneImages, error: '' });
           }
-          return JSON.stringify({ state: 'streaming', text: job.lastText, transient: false, error: '' });
+          return JSON.stringify({ state: 'streaming', text: job.lastText || '', imageCount: (job.lastImages || []).length, transient: false, error: '' });
         }
 
         const okPost = [...relevantNet].reverse().find((e) => e.method === 'POST' && e.status >= 200 && e.status < 300);

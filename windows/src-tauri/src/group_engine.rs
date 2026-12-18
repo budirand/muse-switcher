@@ -226,6 +226,93 @@ pub fn strip_ui_chrome(text: &str) -> String {
   lines.join("\n").trim_end().to_string()
 }
 
+/// Image references embedded in a reply: markdown images,
+/// sandbox:// links, and bare image/media URLs. DOM-captured images
+/// travel separately (GroupChatMessage.images); this covers replies
+/// where the URL only exists in the scraped text.
+pub fn extract_image_refs(text: &str) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  let mut push = |raw: &str, out: &mut Vec<String>| {
+    let u = raw
+      .trim()
+      .trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'')
+      .trim_end_matches(|c| matches!(c, ')' | ']' | ',' | ';'));
+    if u.is_empty() || out.iter().any(|x| x == u) || out.len() >= 5 {
+      return;
+    }
+    out.push(u.to_string());
+  };
+  // Markdown: ![alt](url) / ![alt](<url> "title")
+  let mut rest = text;
+  while let Some(pos) = rest.find("![") {
+    let after = &rest[pos + 2..];
+    let Some(close) = after.find("](") else { break };
+    let inner = &after[close + 2..];
+    let end = inner.find(')').unwrap_or(inner.len());
+    let target = inner[..end].trim();
+    let url = target
+      .strip_prefix('<')
+      .and_then(|t| t.split('>').next())
+      .unwrap_or_else(|| target.split_whitespace().next().unwrap_or(""));
+    push(url, &mut out);
+    rest = &inner[end.min(inner.len())..];
+    if rest.is_empty() {
+      break;
+    }
+  }
+  // Bare sandbox:// and https:// tokens.
+  for token in text.split_whitespace() {
+    let t = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\''));
+    if t.starts_with("sandbox://") {
+      push(t, &mut out);
+    } else if t.starts_with("https://") || t.starts_with("http://") {
+      let lower = t.to_lowercase();
+      let path = lower.split(['?', '#']).next().unwrap_or("");
+      let is_image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| path.ends_with(ext));
+      let is_media = lower.contains("muse.ai")
+        && (lower.contains("/media")
+          || lower.contains("/image")
+          || lower.contains("/file")
+          || lower.contains("attachment"));
+      if is_image || is_media {
+        push(t, &mut out);
+      }
+    }
+  }
+  out
+}
+
+/// Remove image markdown / bare image refs from reply text when the
+/// image itself is sent as a photo/attachment by a bridge.
+pub fn strip_image_markdown(text: &str) -> String {
+  let refs = extract_image_refs(text);
+  let mut s = text.to_string();
+  // Drop whole ![alt](...) constructs.
+  loop {
+    let Some(pos) = s.find("![") else { break };
+    let after = &s[pos + 2..];
+    let Some(close_rel) = after.find("](") else { break };
+    let inner_start = pos + 2 + close_rel + 2;
+    let Some(end_rel) = s[inner_start..].find(')') else { break };
+    let end = inner_start + end_rel + 1;
+    s.replace_range(pos..end, "");
+  }
+  for r in &refs {
+    s = s.replace(r.as_str(), "");
+  }
+  let lines: Vec<&str> = s.lines().map(|l| l.trim_end()).collect();
+  let mut out: Vec<&str> = Vec::new();
+  for line in lines {
+    if line.trim().is_empty() && (out.is_empty() || out.last().map(|l: &&str| l.trim().is_empty()).unwrap_or(false)) {
+      continue;
+    }
+    out.push(line);
+  }
+  out.join("\n").trim().to_string()
+}
+
 /// Split a Discord message by exact mention markup ("<@&roleId>" /
 /// "<@botId>") positions instead of "@alias" text, so email aliases
 /// cannot mis-route. `markups` is (markup, member key, alias); alias is

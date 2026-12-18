@@ -9,6 +9,7 @@
 
 use crate::manager::AppManager;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,10 +21,30 @@ const POLL_TIMEOUT_SECS: u64 = 25;
 /// Telegram caption limit for sendDocument.
 const CAPTION_LIMIT: usize = 1024;
 
+/// Which bot a poll loop belongs to: the shared main bot, or one
+/// member's own bot (member key_id "muse:<accountId>").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramBotKind {
+  Main,
+  Member(String),
+}
+
+impl TelegramBotKind {
+  pub fn label(&self) -> String {
+    match self {
+      TelegramBotKind::Main => "main bot".into(),
+      TelegramBotKind::Member(key) => format!("member bot {key}"),
+    }
+  }
+}
+
 #[derive(Default)]
 pub struct TelegramRuntime {
   pub generation: u64,
-  pub task: Option<tokio::task::JoinHandle<()>>,
+  pub tasks: Vec<tokio::task::JoinHandle<()>>,
+  /// member key_id -> (bot user id, @username) from getMe.
+  pub member_bot_users: HashMap<String, (String, String)>,
+  pub main_bot_user: Option<(String, String)>,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -188,6 +209,41 @@ pub async fn send_document(
   Ok(())
 }
 
+
+/// Upload a local image as a photo (inline preview in Telegram).
+/// Caller falls back to send_document on error (e.g. webp/oversize).
+pub async fn send_photo(
+  token: &str,
+  chat_id: &str,
+  path: &Path,
+  caption: &str,
+) -> Result<(), String> {
+  let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+  let name = path
+    .file_name()
+    .map(|n| n.to_string_lossy().to_string())
+    .unwrap_or_else(|| "image.jpg".into());
+  let part = reqwest::multipart::Part::bytes(bytes).file_name(name);
+  let mut form = reqwest::multipart::Form::new()
+    .text("chat_id", chat_id.trim().to_string())
+    .part("photo", part);
+  let caption: String = caption.chars().take(CAPTION_LIMIT).collect();
+  if !caption.is_empty() {
+    form = form.text("caption", caption);
+  }
+  let resp = client(180)
+    .post(api_url(token, "sendPhoto"))
+    .header("User-Agent", "MuseSwitcherTelegramBridge/1.0")
+    .multipart(form)
+    .send()
+    .await
+    .map_err(req_err)?;
+  let status = resp.status();
+  let text = resp.text().await.map_err(req_err)?;
+  parse_envelope(status, &text)?;
+  Ok(())
+}
+
 /// Register the "/" command menu shown by Telegram clients.
 pub async fn set_my_commands(token: &str) -> Result<(), String> {
   let commands = json!([
@@ -318,8 +374,16 @@ pub fn file_download_url(token: &str, file_path: &str) -> String {
 /// manager bumps it / aborts the stored JoinHandle to stop us; an
 /// in-flight poll can otherwise block up to POLL_TIMEOUT_SECS).
 /// Each incoming message is spawned into mgr.telegram_on_message, so
-/// messages are handled concurrently, not strictly in order.
-pub async fn poll_loop(mgr: Arc<AppManager>, app: AppHandle, token: String, generation: u64) {
+/// messages are handled concurrently, not strictly in order. One
+/// loop runs per bot (main + each configured member bot); the
+/// manager dedups group messages seen by several bots.
+pub async fn poll_loop(
+  mgr: Arc<AppManager>,
+  app: AppHandle,
+  token: String,
+  kind: TelegramBotKind,
+  generation: u64,
+) {
   // getUpdates conflicts with an active webhook (409); clear it once.
   // Best effort: a bad token surfaces properly via getMe below.
   let _ = api_call(
@@ -332,22 +396,28 @@ pub async fn poll_loop(mgr: Arc<AppManager>, app: AppHandle, token: String, gene
 
   // Identify the bot, retrying with backoff (bad token, offline, ...).
   let mut backoff_secs = 2u64;
-  let bot_username = loop {
+  let (bot_id, bot_username) = loop {
     if mgr.telegram_generation().await != generation {
       return;
     }
     match api_call(&token, "getMe", json!({}), 30).await {
       Ok(me) => {
-        break me
+        let id = me
+          .get("id")
+          .and_then(|x| x.as_i64())
+          .map(|i| i.to_string())
+          .unwrap_or_default();
+        let username = me
           .get("username")
           .and_then(|x| x.as_str())
           .or_else(|| me.get("first_name").and_then(|x| x.as_str()))
           .unwrap_or("telegram-bot")
           .to_string();
+        break (id, username);
       }
       Err(e) => {
         mgr
-          .telegram_log(&app, format!("Telegram getMe failed: {e}"))
+          .telegram_log(&app, format!("Telegram getMe failed ({}): {e}", kind.label()))
           .await;
         // 401 = bad/revoked token; do not hot-loop (mirrors the
         // Discord gateway 4004 handling).
@@ -361,7 +431,8 @@ pub async fn poll_loop(mgr: Arc<AppManager>, app: AppHandle, token: String, gene
     return;
   }
   let _ = set_my_commands(&token).await;
-  mgr.telegram_on_ready(&app, bot_username).await;
+  mgr.telegram_on_ready(&app, kind.clone(), bot_id, bot_username)
+    .await;
 
   let mut offset: Option<i64> = None;
   backoff_secs = 2;
@@ -403,8 +474,9 @@ pub async fn poll_loop(mgr: Arc<AppManager>, app: AppHandle, token: String, gene
             }
             let m = Arc::clone(&mgr);
             let a = app.clone();
+            let k = kind.clone();
             tokio::spawn(async move {
-              m.telegram_on_callback(&a, cb).await;
+              m.telegram_on_callback(&a, cb, k).await;
             });
           }
           if let Some(msg) = update.get("message").cloned() {
@@ -413,8 +485,9 @@ pub async fn poll_loop(mgr: Arc<AppManager>, app: AppHandle, token: String, gene
             }
             let m = Arc::clone(&mgr);
             let a = app.clone();
+            let k = kind.clone();
             tokio::spawn(async move {
-              m.telegram_on_message(&a, msg).await;
+              m.telegram_on_message(&a, msg, k).await;
             });
           }
         }
@@ -426,7 +499,7 @@ pub async fn poll_loop(mgr: Arc<AppManager>, app: AppHandle, token: String, gene
         // 409 here usually means another instance is polling the same
         // bot token (or a webhook was re-set after startup).
         mgr
-          .telegram_log(&app, format!("Telegram polling error: {e}"))
+          .telegram_log(&app, format!("Telegram polling error ({}): {e}", kind.label()))
           .await;
         let wait = if e.contains("401") { 30 } else { backoff_secs };
         tokio::time::sleep(Duration::from_secs(wait)).await;

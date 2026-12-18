@@ -1750,6 +1750,8 @@ interface DiscordFormState {
   botToken: string;
   channelId: string;
   groupId: string;
+  /** cfg.groupId at last sync; a change means a remote /grup switch. */
+  syncedGroupId: string;
   streaming: boolean;
   notifyOnComplete: boolean;
   notifyThresholdSecs: number;
@@ -1770,12 +1772,20 @@ function discordPluginEnabled(): boolean {
 
 function syncDiscordForm(): DiscordFormState {
   const cfg = snapshot?.discordConfig;
+  if (discordForm?.dirty && cfg && cfg.groupId !== discordForm.syncedGroupId) {
+    // Remote /grup switch: adopt the new group even with unsaved
+    // edits elsewhere, so the dropdown reflects it and a later Save
+    // does not overwrite it with the stale selection.
+    discordForm.groupId = cfg.groupId;
+    discordForm.syncedGroupId = cfg.groupId;
+  }
   if (!discordForm || !discordForm.dirty) {
     discordForm = {
       dirty: false,
       botToken: "",
       channelId: cfg?.channelId || "",
       groupId: cfg?.groupId || "",
+      syncedGroupId: cfg?.groupId || "",
       streaming: cfg?.streaming !== false,
       notifyOnComplete: cfg?.notifyOnComplete !== false,
       notifyThresholdSecs: cfg?.notifyThresholdSecs ?? 60,
@@ -1843,7 +1853,7 @@ function renderDiscordStage(): string {
             <div class="panel-card-title">Main bot & group channel</div>
             <div class="panel-card-desc" style="margin-bottom:12px">
               One bot, one group channel. Mention members with @roles (run Sync @roles once),
-              @semua for everyone. Commands: !daftar · !kuota · !syncroles · !stop @member · !baru @member.
+              @semua for everyone. Commands: !daftar · !kuota · !syncroles · !stop @member · !baru @member · !grup / !grup &lt;name&gt; / !grup-baru &lt;name&gt; (remote group switch).
               Tokens are stored encrypted on this device only.
             </div>
             <div class="field">
@@ -1970,6 +1980,8 @@ interface TelegramFormState {
   botToken: string;
   chatId: string;
   groupId: string;
+  /** cfg.groupId at last sync; a change means a remote /grup switch. */
+  syncedGroupId: string;
   streaming: boolean;
   notifyOnComplete: boolean;
   notifyThresholdSecs: number;
@@ -1984,12 +1996,17 @@ function telegramPluginEnabled(): boolean {
 
 function syncTelegramForm(): TelegramFormState {
   const cfg = snapshot?.telegramConfig;
+  if (telegramForm?.dirty && cfg && cfg.groupId !== telegramForm.syncedGroupId) {
+    telegramForm.groupId = cfg.groupId;
+    telegramForm.syncedGroupId = cfg.groupId;
+  }
   if (!telegramForm || !telegramForm.dirty) {
     telegramForm = {
       dirty: false,
       botToken: "",
       chatId: cfg?.chatId || "",
       groupId: cfg?.groupId || "",
+      syncedGroupId: cfg?.groupId || "",
       streaming: cfg?.streaming !== false,
       notifyOnComplete: cfg?.notifyOnComplete !== false,
       notifyThresholdSecs: cfg?.notifyThresholdSecs ?? 60,
@@ -2052,7 +2069,7 @@ function renderTelegramStage(): string {
               Create a bot with @BotFather, paste its token here, then send /start to your bot:
               it replies with your Chat ID. Only that chat ID is accepted.
               Mention members with @shortname, @semua for everyone.
-              Commands: !daftar · !kuota · !stop @member · !baru @member.
+              Commands: !daftar · !kuota · !stop @member · !baru @member · /grup / /grup &lt;name&gt; / /grup_baru &lt;name&gt; (remote group switch).
               Token is stored encrypted on this device only.
             </div>
             <div class="field">

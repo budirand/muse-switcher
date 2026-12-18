@@ -1,4 +1,5 @@
 mod crypto_backup;
+mod discord;
 mod group_engine;
 mod manager;
 mod models;

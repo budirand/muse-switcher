@@ -18,10 +18,11 @@ use crate::models::{
   merge_site_adapters, now_ms, resolve_adapter_for_host, save_store_atomic, AccountBotState,
   AccountPageError, AccountProxyState, AutoApproveLogEntry, BackupPayload, CookieSpec, DownloadItemRecord, ExternalAgentRecord,
   GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupSharedSkill, ManagerSnapshot, MemberKey,
-  MuseAccountRecord, MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState,
+  DiscordBridgeState, DiscordChannelMapping, MuseAccountRecord, MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState,
   SiteAdapterConfig, SiteAdaptersSnapshot, SkillRecord, SyncImportSummary, UpdateState,
   WebDavConfig,
 };
+use crate::discord::{self, GatewayKind};
 use crate::muse_scripts;
 use crate::updater::{download_and_launch_windows_installer, fetch_latest_github_release};
 use serde_json::{json, Value};
@@ -84,6 +85,8 @@ struct InnerState {
   last_assigned_ms: HashMap<String, i64>,
   sticky_channel_account: HashMap<String, MemberKey>,
   group_context_synced: HashMap<String, String>,
+  discord_state: DiscordBridgeState,
+  discord_stop_members: HashSet<String>,
   downloads: Vec<DownloadItemRecord>,
   pending_dl_by_url: HashMap<String, VecDeque<(String, PathBuf)>>,
   relay_state: RelayState,
@@ -91,6 +94,7 @@ struct InnerState {
 
 pub struct AppManager {
   inner: Mutex<InnerState>,
+  discord: Mutex<discord::DiscordRuntime>,
 }
 
 impl AppManager {
@@ -110,6 +114,7 @@ impl AppManager {
     let active_group_id = store.group_chats.first().map(|g| g.id.clone());
 
     Self {
+      discord: Mutex::new(discord::DiscordRuntime::default()),
       inner: Mutex::new(InnerState {
         user_data_dir: base,
         store_path,
@@ -140,6 +145,8 @@ impl AppManager {
         last_assigned_ms: HashMap::new(),
         sticky_channel_account: HashMap::new(),
         group_context_synced: HashMap::new(),
+        discord_state: DiscordBridgeState::default(),
+        discord_stop_members: HashSet::new(),
         downloads: Vec::new(),
         pending_dl_by_url: HashMap::new(),
         relay_state: RelayState::idle(17420),
@@ -209,6 +216,8 @@ impl AppManager {
       downloads: st.downloads.clone(),
       relay_state: st.relay_state.clone(),
       auto_approve_log: st.store.auto_approve_log.clone(),
+      discord_config: st.store.discord_bridge.view(),
+      discord_state: st.discord_state.clone(),
     }
   }
 
@@ -1543,6 +1552,16 @@ impl AppManager {
     self.ensure_auto_approve_views(app, false).await;
     if relay_cfg.enabled {
       crate::relay::apply_relay_config(Arc::clone(self), app.clone(), relay_cfg);
+    }
+    {
+      let should = {
+        let st = self.inner.lock().await;
+        st.store.discord_bridge.auto_connect
+          && st.store.plugins.iter().any(|p| p.id == "builtin-discord-bridge" && p.enabled)
+      };
+      if should {
+        let _ = self.discord_connect(app).await;
+      }
     }
 
     // 5s live probe loop (foreground + lightweight background needs_auth check)
@@ -3127,6 +3146,9 @@ impl AppManager {
             }
           }
         }
+        if pid == "builtin-discord-bridge" && !en {
+          self.discord_disconnect(app).await;
+        }
         self.sync_plugins_to_all(app).await;
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -3256,6 +3278,28 @@ impl AppManager {
           }
         }
         Ok(json!({ "output": out }))
+      }
+
+      // ---- Discord Bridge plugin ----
+      "updateDiscordConfig" => {
+        self.discord_update_config(app, &arg0).await?;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+      "discordConnect" => {
+        self.discord_connect(app).await?;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+      "discordDisconnect" => {
+        self.discord_disconnect(app).await;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+      "discordSyncRoles" => {
+        let msg = self.discord_sync_roles(app).await?;
+        {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(msg);
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
       // ---- Settings & Adapters ----
@@ -3708,6 +3752,22 @@ impl AppManager {
     auto_channels: Option<Vec<String>>,
     split_by_mention: bool,
   ) -> Result<ManagerSnapshot, String> {
+    let (snap, _jobs) = self
+      .send_group_message_jobs(app, group_id, content, target_members, auto_channels, split_by_mention)
+      .await?;
+    Ok(snap)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn send_group_message_jobs(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    content: String,
+    target_members: Option<Vec<MemberKey>>,
+    auto_channels: Option<Vec<String>>,
+    split_by_mention: bool,
+  ) -> Result<(ManagerSnapshot, Vec<(EligibleMember, String)>), String> {
     if content.is_empty() {
       return Err("发送内容不能为空".into());
     }
@@ -3820,6 +3880,8 @@ impl AppManager {
       (g_clone.workflow_mode, jobs)
     };
     let snap = self.persist_and_emit(app).await;
+    let job_refs: Vec<(EligibleMember, String)> =
+      jobs.iter().map(|(m, mid, _, _)| (m.clone(), mid.clone())).collect();
 
     let mgr = Arc::clone(self);
     let app_c = app.clone();
@@ -3840,7 +3902,7 @@ impl AppManager {
         });
       }
     }
-    Ok(snap)
+    Ok((snap, job_refs))
   }
 
   async fn retry_group_message(
@@ -4167,6 +4229,11 @@ impl AppManager {
     let mut last_disp = String::new();
     for _ in 0..400 {
       tokio::time::sleep(Duration::from_millis(450)).await;
+      if self.inner.lock().await.discord_stop_members.remove(&member.key.key_id()) {
+        let _ = wv.eval("(()=>{const b=document.querySelector('button[aria-label*=\"Stop\" i],button[data-testid*=\"stop\" i]');if(b)b.click();return true})()");
+        self.update_msg(app, group_id, msg_id, Some("error"), Some(last_real.clone()), Some(Some("Stopped from Discord (!stop)".into())), true).await;
+        return None;
+      }
       let Some(p) = Self::eval_json(&wv, &poll_js).await else { continue };
       let state = p.get("state").and_then(|s| s.as_str()).unwrap_or("streaming");
       let transient = p.get("transient").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -5001,4 +5068,929 @@ impl AppManager {
       _ => Err(format!("未知 Relay 指令：{method}")),
     }
   }
+  // ---------------------------------------------------------- Discord Bridge
+
+  pub async fn discord_generation(&self) -> u64 {
+    self.discord.lock().await.generation
+  }
+
+  pub async fn discord_log(&self, app: &AppHandle, line: String) {
+    {
+      let mut st = self.inner.lock().await;
+      let ts = now_ms();
+      st.discord_state.log.push(format!("[{ts}] {line}"));
+      let n = st.discord_state.log.len();
+      if n > 120 {
+        st.discord_state.log.drain(0..n - 120);
+      }
+    }
+    self.emit_snapshot(app).await;
+  }
+
+  async fn discord_set_status(&self, app: &AppHandle, status: &str, error: Option<String>) {
+    {
+      let mut st = self.inner.lock().await;
+      st.discord_state.status = status.into();
+      st.discord_state.error = error;
+    }
+    self.emit_snapshot(app).await;
+  }
+
+  async fn discord_tokens(&self) -> (String, HashMap<String, String>, PathBuf) {
+    let st = self.inner.lock().await;
+    let dir = st.user_data_dir.clone();
+    let main = discord::decrypt_token(&dir, &st.store.discord_bridge.bot_token_enc)
+      .unwrap_or_default();
+    let mut members = HashMap::new();
+    for (k, enc) in &st.store.discord_bridge.member_bot_tokens_enc {
+      if let Some(tok) = discord::decrypt_token(&dir, enc) {
+        if !tok.is_empty() {
+          members.insert(k.clone(), tok);
+        }
+      }
+    }
+    (main, members, dir)
+  }
+
+  async fn discord_update_config(&self, _app: &AppHandle, arg: &Value) -> Result<(), String> {
+    let mut st = self.inner.lock().await;
+    let dir = st.user_data_dir.clone();
+    let cfg = &mut st.store.discord_bridge;
+    if let Some(tok) = arg.get("botToken").and_then(|v| v.as_str()) {
+      let tok = tok.trim();
+      if tok == "__CLEAR__" {
+        cfg.bot_token_enc.clear();
+      } else if !tok.is_empty() {
+        cfg.bot_token_enc = discord::encrypt_token(&dir, tok);
+      }
+    }
+    if let Some(v) = arg.get("channelId").and_then(|v| v.as_str()) {
+      cfg.channel_id = v.trim().to_string();
+    }
+    if let Some(v) = arg.get("groupId").and_then(|v| v.as_str()) {
+      cfg.group_id = v.trim().to_string();
+    }
+    if let Some(v) = arg.get("streaming").and_then(|v| v.as_bool()) {
+      cfg.streaming = v;
+    }
+    if let Some(v) = arg.get("notifyOnComplete").and_then(|v| v.as_bool()) {
+      cfg.notify_on_complete = v;
+    }
+    if let Some(v) = arg.get("notifyThresholdSecs").and_then(|v| v.as_i64()) {
+      cfg.notify_threshold_secs = v.clamp(0, 3600);
+    }
+    if let Some(v) = arg.get("autoConnect").and_then(|v| v.as_bool()) {
+      cfg.auto_connect = v;
+    }
+    if let Some(arr) = arg.get("channelMappings").and_then(|v| v.as_array()) {
+      let mut maps = Vec::new();
+      for item in arr {
+        let cid = item
+          .get("channelId")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        if cid.is_empty() {
+          continue;
+        }
+        let aliases = item
+          .get("memberAliases")
+          .and_then(|v| v.as_array())
+          .map(|a| {
+            a.iter()
+              .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+              .filter(|s| !s.is_empty())
+              .collect::<Vec<_>>()
+          })
+          .unwrap_or_default();
+        maps.push(DiscordChannelMapping {
+          channel_id: cid,
+          member_aliases: aliases,
+        });
+      }
+      cfg.channel_mappings = maps;
+    }
+    if let Some(obj) = arg.get("memberBotTokens").and_then(|v| v.as_object()) {
+      for (k, v) in obj {
+        let tok = v.as_str().unwrap_or("").trim();
+        if tok == "__CLEAR__" {
+          cfg.member_bot_tokens_enc.remove(k);
+        } else if !tok.is_empty() {
+          cfg.member_bot_tokens_enc
+            .insert(k.clone(), discord::encrypt_token(&dir, tok));
+        }
+      }
+    }
+    Ok(())
+  }
+
+  async fn discord_connect(self: &Arc<Self>, app: &AppHandle) -> Result<(), String> {
+    let enabled = {
+      let st = self.inner.lock().await;
+      st.store
+        .plugins
+        .iter()
+        .any(|p| p.id == "builtin-discord-bridge" && p.enabled)
+    };
+    if !enabled {
+      return Err("Enable the Discord Bridge plugin first".into());
+    }
+    let (main_token, member_tokens, _dir) = self.discord_tokens().await;
+    if main_token.is_empty() && member_tokens.is_empty() {
+      return Err("No bot token configured".into());
+    }
+    // Stop previous generation.
+    let generation = {
+      let mut rt = self.discord.lock().await;
+      rt.generation += 1;
+      for t in rt.tasks.drain(..) {
+        t.abort();
+      }
+      rt.webhooks.clear();
+      rt.member_bot_users.clear();
+      rt.main_bot_user = None;
+      rt.generation
+    };
+    {
+      let mut st = self.inner.lock().await;
+      st.discord_state = DiscordBridgeState {
+        status: "connecting".into(),
+        ..DiscordBridgeState::default()
+      };
+      st.store.discord_bridge.auto_connect = true;
+      save_store_atomic(&st.store, &st.store_path);
+    }
+    self.emit_snapshot(app).await;
+    let mut tasks = Vec::new();
+    if !main_token.is_empty() {
+      tasks.push(tokio::spawn(discord::gateway_loop(
+        Arc::clone(self),
+        app.clone(),
+        main_token,
+        GatewayKind::Main,
+        generation,
+      )));
+    }
+    for (key_id, tok) in member_tokens {
+      tasks.push(tokio::spawn(discord::gateway_loop(
+        Arc::clone(self),
+        app.clone(),
+        tok,
+        GatewayKind::Member(key_id),
+        generation,
+      )));
+    }
+    self.discord.lock().await.tasks = tasks;
+    self.discord_log(app, "Connecting to Discord gateway…".into()).await;
+    Ok(())
+  }
+
+  async fn discord_disconnect(&self, app: &AppHandle) {
+    {
+      let mut rt = self.discord.lock().await;
+      rt.generation += 1;
+      for t in rt.tasks.drain(..) {
+        t.abort();
+      }
+      rt.webhooks.clear();
+      rt.member_bot_users.clear();
+      rt.main_bot_user = None;
+    }
+    {
+      let mut st = self.inner.lock().await;
+      st.discord_state.status = "disconnected".into();
+      st.discord_state.bot_username = None;
+      st.discord_state.bot_user_id = None;
+      st.discord_state.member_bots.clear();
+      st.store.discord_bridge.auto_connect = false;
+      save_store_atomic(&st.store, &st.store_path);
+    }
+    self.discord_log(app, "Disconnected.".into()).await;
+  }
+
+  pub async fn discord_on_ready(
+    &self,
+    app: &AppHandle,
+    kind: GatewayKind,
+    user_id: String,
+    username: String,
+  ) {
+    match &kind {
+      GatewayKind::Main => {
+        self.discord.lock().await.main_bot_user =
+          Some((user_id.clone(), username.clone()));
+        {
+          let mut st = self.inner.lock().await;
+          st.discord_state.status = "connected".into();
+          st.discord_state.bot_username = Some(username.clone());
+          st.discord_state.bot_user_id = Some(user_id);
+          st.discord_state.error = None;
+        }
+        self.discord_log(app, format!("Main bot connected as {username}")).await;
+      }
+      GatewayKind::Member(key_id) => {
+        self.discord
+          .lock()
+          .await
+          .member_bot_users
+          .insert(key_id.clone(), (user_id.clone(), username.clone()));
+        {
+          let mut st = self.inner.lock().await;
+          if st.discord_state.status != "connected" {
+            st.discord_state.status = "connected".into();
+          }
+          st.discord_state
+            .member_bots
+            .insert(key_id.clone(), format!("{username} ({user_id})"));
+        }
+        self.discord_log(app, format!("Member bot {key_id} connected as {username}"))
+          .await;
+      }
+    }
+  }
+
+  fn discord_group_locked(st: &InnerState) -> Option<GroupChatRecord> {
+    let gid = &st.store.discord_bridge.group_id;
+    if !gid.is_empty() {
+      if let Some(g) = st.store.group_chats.iter().find(|g| &g.id == gid) {
+        return Some(g.clone());
+      }
+    }
+    if let Some(active) = &st.active_group_id {
+      if let Some(g) = st.store.group_chats.iter().find(|g| &g.id == active) {
+        return Some(g.clone());
+      }
+    }
+    st.store.group_chats.first().cloned()
+  }
+
+  async fn discord_sync_roles(&self, app: &AppHandle) -> Result<String, String> {
+    let (main_token, _, _) = self.discord_tokens().await;
+    if main_token.is_empty() {
+      return Err("Main bot token is not configured".into());
+    }
+    let (channel_id, wanted) = {
+      let st = self.inner.lock().await;
+      let group = Self::discord_group_locked(&st).ok_or("No group chat exists yet")?;
+      let eligible = Self::eligible_members_locked(&st, &group);
+      let mut wanted: Vec<(String, String)> =
+        eligible.iter().map(|m| (m.key.key_id(), m.alias.clone())).collect();
+      wanted.push(("semua".into(), "semua".into()));
+      (st.store.discord_bridge.channel_id.clone(), wanted)
+    };
+    if channel_id.is_empty() {
+      return Err("Channel ID is not configured".into());
+    }
+    let guild_id = discord::channel_guild_id(&main_token, &channel_id).await?;
+    let roles = discord::sync_roles(&main_token, &guild_id, &wanted).await?;
+    {
+      let mut st = self.inner.lock().await;
+      st.store.discord_bridge.guild_id = guild_id;
+      for (k, v) in &roles {
+        st.store.discord_bridge.role_ids.insert(k.clone(), v.clone());
+      }
+    }
+    let msg = format!(
+      "Synced {} mentionable role(s): {}",
+      roles.len(),
+      wanted.iter().map(|(_, n)| format!("@{n}")).collect::<Vec<_>>().join(", ")
+    );
+    self.discord_log(app, msg.clone()).await;
+    Ok(msg)
+  }
+
+  /// Send as member: own bot first, then webhook (name/avatar), then main bot.
+  async fn discord_send_as_member(
+    &self,
+    channel_id: &str,
+    member: &EligibleMember,
+    content: &str,
+  ) -> Result<(String, String), String> {
+    // returns (message_id, via) via = "bot:<key>" | "webhook" | "main"
+    let (main_token, member_tokens, _) = self.discord_tokens().await;
+    if let Some(tok) = member_tokens.get(&member.key.key_id()) {
+      if let Ok(mid) = discord::send_bot_message(tok, channel_id, content).await {
+        return Ok((mid, format!("bot:{}", member.key.key_id())));
+      }
+    }
+    if !main_token.is_empty() {
+      let avatar = {
+        let st = self.inner.lock().await;
+        st.store
+          .accounts
+          .iter()
+          .find(|a| a.id == member.key.id)
+          .and_then(|a| a.avatar_url.clone())
+      };
+      let wh = {
+        let rt = self.discord.lock().await;
+        rt.webhooks.get(channel_id).cloned()
+      };
+      let wh = match wh {
+        Some(w) => Some(w),
+        None => match discord::ensure_webhook(&main_token, channel_id).await {
+          Ok(w) => {
+            self.discord
+              .lock()
+              .await
+              .webhooks
+              .insert(channel_id.to_string(), w.clone());
+            Some(w)
+          }
+          Err(_) => None,
+        },
+      };
+      if let Some((wid, wtok)) = wh {
+        if let Ok(mid) = discord::send_webhook_message(
+          &wid,
+          &wtok,
+          &member.alias,
+          avatar.as_deref(),
+          content,
+        )
+        .await
+        {
+          return Ok((mid, "webhook".into()));
+        }
+      }
+      let mid = discord::send_bot_message(
+        &main_token,
+        channel_id,
+        &format!("**{}**: {}", member.alias, content),
+      )
+      .await?;
+      return Ok((mid, "main".into()));
+    }
+    Err("No bot token available to reply".into())
+  }
+
+  async fn discord_edit_as_member(
+    &self,
+    channel_id: &str,
+    member: &EligibleMember,
+    message_id: &str,
+    via: &str,
+    content: &str,
+  ) {
+    let (main_token, member_tokens, _) = self.discord_tokens().await;
+    if let Some(key) = via.strip_prefix("bot:") {
+      if let Some(tok) = member_tokens.get(key) {
+        let _ = discord::edit_bot_message(tok, channel_id, message_id, content).await;
+        return;
+      }
+    }
+    if via == "webhook" {
+      let wh = {
+        let rt = self.discord.lock().await;
+        rt.webhooks.get(channel_id).cloned()
+      };
+      if let Some((wid, wtok)) = wh {
+        let _ = discord::edit_webhook_message(&wid, &wtok, message_id, content).await;
+        return;
+      }
+    }
+    if !main_token.is_empty() {
+      let _ = discord::edit_bot_message(
+        &main_token,
+        channel_id,
+        message_id,
+        &format!("**{}**: {}", member.alias, content),
+      )
+      .await;
+    }
+  }
+
+  async fn discord_send_plain(&self, channel_id: &str, content: &str) {
+    let (main_token, member_tokens, _) = self.discord_tokens().await;
+    let tok = if !main_token.is_empty() {
+      Some(main_token)
+    } else {
+      member_tokens.values().next().cloned()
+    };
+    if let Some(tok) = tok {
+      for chunk in discord::chunk_text(content, 1900) {
+        let _ = discord::send_bot_message(&tok, channel_id, &chunk).await;
+      }
+    }
+  }
+
+  async fn discord_upload_as_member(
+    &self,
+    channel_id: &str,
+    member: &EligibleMember,
+    path: &PathBuf,
+    caption: &str,
+  ) {
+    let (main_token, member_tokens, _) = self.discord_tokens().await;
+    if let Some(tok) = member_tokens.get(&member.key.key_id()) {
+      if discord::upload_file_bot(tok, channel_id, path, caption).await.is_ok() {
+        return;
+      }
+    }
+    if main_token.is_empty() {
+      return;
+    }
+    let avatar = {
+      let st = self.inner.lock().await;
+      st.store
+        .accounts
+        .iter()
+        .find(|a| a.id == member.key.id)
+        .and_then(|a| a.avatar_url.clone())
+    };
+    let wh = {
+      let rt = self.discord.lock().await;
+      rt.webhooks.get(channel_id).cloned()
+    };
+    if let Some((wid, wtok)) = wh {
+      if discord::upload_file_webhook(&wid, &wtok, &member.alias, avatar.as_deref(), path, caption)
+        .await
+        .is_ok()
+      {
+        return;
+      }
+    }
+    let _ = discord::upload_file_bot(&main_token, channel_id, path, caption).await;
+  }
+
+  /// Watch one group job and mirror it to Discord (streaming edits,
+  /// final chunks, output files, completion ping).
+  #[allow(clippy::too_many_arguments)]
+  async fn discord_watch_job(
+    self: Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    member: EligibleMember,
+    msg_id: String,
+    channel_id: String,
+    requester_id: String,
+    started_ms: i64,
+    downloads_before: HashSet<String>,
+  ) {
+    let (streaming, notify, threshold) = {
+      let st = self.inner.lock().await;
+      let c = &st.store.discord_bridge;
+      (c.streaming, c.notify_on_complete, c.notify_threshold_secs)
+    };
+    let mut posted: Option<(String, String)> = None; // (discord msg id, via)
+    let mut last_sent = String::new();
+    loop {
+      tokio::time::sleep(Duration::from_millis(2500)).await;
+      let (status, content, error) = {
+        let st = self.inner.lock().await;
+        match st
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        {
+          Some(m) => (m.status.clone(), m.content.clone(), m.error.clone()),
+          None => return,
+        }
+      };
+      let done = status == "done" || status == "error" || status == "needs_auth";
+      if !done {
+        if streaming && !content.trim().is_empty() && content != last_sent {
+          let preview: String = content.chars().take(1850).collect();
+          let text = format!("{preview} ▌");
+          match &posted {
+            None => {
+              if let Ok(p) = self.discord_send_as_member(&channel_id, &member, &text).await {
+                posted = Some(p);
+                last_sent = content.clone();
+              }
+            }
+            Some((mid, via)) => {
+              self.discord_edit_as_member(&channel_id, &member, mid, via, &text).await;
+              last_sent = content.clone();
+            }
+          }
+        }
+        continue;
+      }
+      // Final.
+      let final_text = if status == "done" {
+        if content.trim().is_empty() {
+          "(empty reply)".to_string()
+        } else {
+          content.clone()
+        }
+      } else {
+        format!(
+          "⚠️ {} failed: {}",
+          member.alias,
+          error.unwrap_or_else(|| status.clone())
+        )
+      };
+      let chunks = discord::chunk_text(&final_text, 1900);
+      for (i, chunk) in chunks.iter().enumerate() {
+        if i == 0 {
+          if let Some((mid, via)) = &posted {
+            self.discord_edit_as_member(&channel_id, &member, mid, via, chunk).await;
+            continue;
+          }
+        }
+        let _ = self.discord_send_as_member(&channel_id, &member, chunk).await;
+      }
+      // Output files downloaded during the job.
+      let new_files: Vec<PathBuf> = {
+        let st = self.inner.lock().await;
+        st.downloads
+          .iter()
+          .filter(|d| {
+            d.status == "done"
+              && !downloads_before.contains(&d.id)
+              && d.updated_at_ms >= started_ms - 5000
+          })
+          .map(|d| PathBuf::from(&d.path))
+          .filter(|p| p.exists())
+          .collect()
+      };
+      for f in new_files.iter().take(5) {
+        let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+        if size > 0 && size <= 25 * 1024 * 1024 {
+          self.discord_upload_as_member(
+            &channel_id,
+            &member,
+            f,
+            &format!("📎 output from {}", member.alias),
+          )
+          .await;
+        }
+      }
+      let elapsed = (now_ms() - started_ms) / 1000;
+      if notify && !requester_id.is_empty() && elapsed >= threshold {
+        self.discord_send_plain(
+          &channel_id,
+          &format!("<@{requester_id}> ✅ {} finished ({elapsed}s)", member.alias),
+        )
+        .await;
+      }
+      let _ = app;
+      return;
+    }
+  }
+
+  pub async fn discord_on_message(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    kind: GatewayKind,
+    data: Value,
+  ) {
+    let author = data.get("author").cloned().unwrap_or(Value::Null);
+    if author.get("bot").and_then(|b| b.as_bool()).unwrap_or(false) {
+      return;
+    }
+    let channel_id = data
+      .get("channel_id")
+      .and_then(|c| c.as_str())
+      .unwrap_or_default()
+      .to_string();
+    let content_raw = data
+      .get("content")
+      .and_then(|c| c.as_str())
+      .unwrap_or_default()
+      .to_string();
+    let requester_id = author
+      .get("id")
+      .and_then(|i| i.as_str())
+      .unwrap_or_default()
+      .to_string();
+    let requester_name = author
+      .get("username")
+      .and_then(|u| u.as_str())
+      .unwrap_or("Discord user")
+      .to_string();
+
+    let (cfg_channel, mappings, group) = {
+      let st = self.inner.lock().await;
+      if !st
+        .store
+        .plugins
+        .iter()
+        .any(|p| p.id == "builtin-discord-bridge" && p.enabled)
+      {
+        return;
+      }
+      (
+        st.store.discord_bridge.channel_id.clone(),
+        st.store.discord_bridge.channel_mappings.clone(),
+        Self::discord_group_locked(&st),
+      )
+    };
+    let mapping = mappings.iter().find(|m| m.channel_id == channel_id);
+    if channel_id != cfg_channel && mapping.is_none() {
+      return;
+    }
+    let Some(group) = group else {
+      self.discord_send_plain(&channel_id, "No group chat exists in Muse Switcher yet.")
+        .await;
+      return;
+    };
+    let eligible_all = {
+      let st = self.inner.lock().await;
+      Self::eligible_members_locked(&st, &group)
+    };
+    // Multi-channel filter: only mapped aliases may answer here.
+    let eligible: Vec<EligibleMember> = match mapping {
+      Some(m) if !m.member_aliases.is_empty() => eligible_all
+        .iter()
+        .filter(|e| {
+          m.member_aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&e.alias))
+        })
+        .cloned()
+        .collect(),
+      _ => eligible_all.clone(),
+    };
+    if eligible.is_empty() {
+      self.discord_send_plain(&channel_id, "No eligible Muse members for this channel.")
+        .await;
+      return;
+    }
+
+    // Resolve mentions: roles, member bots, @semua/@all, @alias text.
+    let (role_ids, member_bot_users, main_bot_user) = {
+      let st = self.inner.lock().await;
+      let rt = self.discord.lock().await;
+      (
+        st.store.discord_bridge.role_ids.clone(),
+        rt.member_bot_users.clone(),
+        rt.main_bot_user.clone(),
+      )
+    };
+    let mut targets: Vec<MemberKey> = Vec::new();
+    let mut mention_all = false;
+    let lower = content_raw.to_lowercase();
+    if lower.contains("@semua") || lower.contains("@all") || lower.contains("@everyone") {
+      mention_all = true;
+    }
+    for (key, role_id) in &role_ids {
+      if content_raw.contains(&format!("<@&{role_id}>")) {
+        if key == "semua" {
+          mention_all = true;
+        } else if let Some(m) = eligible.iter().find(|e| &e.key.key_id() == key) {
+          if !targets.contains(&m.key) {
+            targets.push(m.key.clone());
+          }
+        }
+      }
+    }
+    for (key_id, (bot_uid, _)) in &member_bot_users {
+      if content_raw.contains(&format!("<@{bot_uid}>"))
+        || content_raw.contains(&format!("<@!{bot_uid}>"))
+      {
+        if let Some(m) = eligible.iter().find(|e| &e.key.key_id() == key_id) {
+          if !targets.contains(&m.key) {
+            targets.push(m.key.clone());
+          }
+        }
+      }
+    }
+    // Member-bot gateway copies: main bot (when connected) owns dispatch
+    // to avoid duplicates; a member bot only dispatches when it is the
+    // one mentioned and no main bot is connected.
+    if let GatewayKind::Member(key_id) = &kind {
+      let mentioned_me = member_bot_users
+        .get(key_id)
+        .map(|(uid, _)| {
+          content_raw.contains(&format!("<@{uid}>"))
+            || content_raw.contains(&format!("<@!{uid}>"))
+        })
+        .unwrap_or(false);
+      if main_bot_user.is_some() || !mentioned_me {
+        return;
+      }
+    }
+    // Clean content: replace mention markup with @alias.
+    let mut content = content_raw.clone();
+    for (key, role_id) in &role_ids {
+      let alias = if key == "semua" {
+        "semua".to_string()
+      } else {
+        eligible_all
+          .iter()
+          .find(|e| &e.key.key_id() == key)
+          .map(|e| e.alias.clone())
+          .unwrap_or_default()
+      };
+      if !alias.is_empty() {
+        content = content.replace(&format!("<@&{role_id}>"), &format!("@{alias}"));
+      }
+    }
+    for (key_id, (bot_uid, _)) in &member_bot_users {
+      if let Some(m) = eligible_all.iter().find(|e| &e.key.key_id() == key_id) {
+        content = content
+          .replace(&format!("<@{bot_uid}>"), &format!("@{}", m.alias))
+          .replace(&format!("<@!{bot_uid}>"), &format!("@{}", m.alias));
+      }
+    }
+    if let Some((main_uid, _)) = &main_bot_user {
+      content = content
+        .replace(&format!("<@{main_uid}>"), "")
+        .replace(&format!("<@!{main_uid}>"), "");
+    }
+    let content = content.trim().to_string();
+
+    // Control commands.
+    let find_member = |text: &str| -> Option<EligibleMember> {
+      eligible
+        .iter()
+        .find(|e| text.to_lowercase().contains(&format!("@{}", e.alias.to_lowercase())))
+        .cloned()
+    };
+    if let Some(cmd) = content.strip_prefix('!') {
+      let mut parts = cmd.splitn(2, char::is_whitespace);
+      let name = parts.next().unwrap_or("").to_lowercase();
+      let rest = parts.next().unwrap_or("").trim().to_string();
+      match name.as_str() {
+        "daftar" | "members" | "list" => {
+          let lines: Vec<String> = eligible
+            .iter()
+            .map(|e| format!("• @{} ({})", e.alias, e.key.kind))
+            .collect();
+          self.discord_send_plain(
+            &channel_id,
+            &format!("Members in {}:\n{}", group.name, lines.join("\n")),
+          )
+          .await;
+          return;
+        }
+        "kuota" | "quota" => {
+          let lines = {
+            let st = self.inner.lock().await;
+            eligible
+              .iter()
+              .map(|e| {
+                if e.key.kind == "muse" {
+                  if let Some(acc) = st.store.accounts.iter().find(|a| a.id == e.key.id) {
+                    let q = acc
+                      .quota_text
+                      .clone()
+                      .filter(|s| !s.is_empty())
+                      .or_else(|| acc.quota_percent.map(|p| format!("{p}% remaining")))
+                      .unwrap_or_else(|| "quota unknown".into());
+                    return format!("• @{}: {}", e.alias, q);
+                  }
+                }
+                format!("• @{}: external agent", e.alias)
+              })
+              .collect::<Vec<_>>()
+          };
+          self.discord_send_plain(&channel_id, &format!("Quota:\n{}", lines.join("\n")))
+            .await;
+          return;
+        }
+        "syncroles" => {
+          match self.discord_sync_roles(app).await {
+            Ok(msg) => self.discord_send_plain(&channel_id, &msg).await,
+            Err(e) => {
+              self.discord_send_plain(&channel_id, &format!("syncroles failed: {e}"))
+                .await
+            }
+          }
+          return;
+        }
+        "stop" => {
+          if let Some(m) = find_member(&rest).or_else(|| find_member(&content)) {
+            self.inner
+              .lock()
+              .await
+              .discord_stop_members
+              .insert(m.key.key_id());
+            self.discord_send_plain(&channel_id, &format!("⏹ Stopping @{}…", m.alias))
+              .await;
+          } else {
+            self.discord_send_plain(&channel_id, "Usage: !stop @member").await;
+          }
+          return;
+        }
+        "baru" | "new" | "newchat" => {
+          if let Some(m) = find_member(&rest).or_else(|| find_member(&content)) {
+            if m.key.kind == "muse" {
+              if let Ok(label) = self.ensure_account_view(app, &m.key.id, false).await {
+                if let Some(wv) = app.get_webview(&label) {
+                  let _ = wv.navigate(Url::parse("https://muse.ai/").unwrap());
+                }
+              }
+              let mut st = self.inner.lock().await;
+              if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group.id) {
+                g.thread_bindings.remove(&m.key.key_id());
+              }
+              st.group_context_synced
+                .retain(|k, _| !k.ends_with(&m.key.key_id()));
+            }
+            self.discord_send_plain(
+              &channel_id,
+              &format!("🆕 New chat started for @{}", m.alias),
+            )
+            .await;
+          } else {
+            self.discord_send_plain(&channel_id, "Usage: !baru @member").await;
+          }
+          return;
+        }
+        "help" => {
+          self.discord_send_plain(
+            &channel_id,
+            "Commands: !daftar · !kuota · !syncroles · !stop @member · !baru @member\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
+          )
+          .await;
+          return;
+        }
+        _ => {}
+      }
+    }
+
+    // Attachments: forward links + download locally for reference.
+    let mut attachment_note = String::new();
+    if let Some(atts) = data.get("attachments").and_then(|a| a.as_array()) {
+      let dir = {
+        let st = self.inner.lock().await;
+        st.user_data_dir.join("discord-attachments")
+      };
+      for att in atts.iter().take(5) {
+        let url = att.get("url").and_then(|u| u.as_str()).unwrap_or("");
+        let fname = att
+          .get("filename")
+          .and_then(|f| f.as_str())
+          .unwrap_or("attachment")
+          .replace(['/', '\\'], "_");
+        if url.is_empty() {
+          continue;
+        }
+        let dest = dir.join(format!("{}-{}", now_ms(), fname));
+        let saved = discord::download_attachment(url, &dest).await.ok();
+        attachment_note.push_str(&format!(
+          "\n[Discord attachment: {fname} {url}{}]",
+          saved
+            .map(|p| format!(" saved to {}", p.display()))
+            .unwrap_or_default()
+        ));
+      }
+    }
+
+    let prompt = if content.is_empty() && !attachment_note.is_empty() {
+      format!("Please look at the attached file(s).{attachment_note}")
+    } else {
+      format!("{content}{attachment_note}")
+    };
+    if prompt.trim().is_empty() {
+      return;
+    }
+    // No explicit target: whole eligible set answers (group default),
+    // unless this channel is mapped, then mapped members only.
+    let target_members = if mention_all {
+      Some(eligible.iter().map(|e| e.key.clone()).collect())
+    } else if !targets.is_empty() {
+      Some(targets)
+    } else if mapping.is_some() {
+      Some(eligible.iter().map(|e| e.key.clone()).collect())
+    } else {
+      None
+    };
+    let downloads_before: HashSet<String> = {
+      let st = self.inner.lock().await;
+      st.downloads.iter().map(|d| d.id.clone()).collect()
+    };
+    let started_ms = now_ms();
+    self.discord_log(
+      app,
+      format!("Discord message from {requester_name} in #{channel_id}: {}", prompt.chars().take(120).collect::<String>()),
+    )
+    .await;
+    match self
+      .send_group_message_jobs(
+        app,
+        group.id.clone(),
+        prompt,
+        target_members,
+        None,
+        true, // split tasks by mention
+      )
+      .await
+    {
+      Ok((_snap, jobs)) => {
+        for (member, msg_id) in jobs {
+          let mgr = Arc::clone(self);
+          let a = app.clone();
+          let gid = group.id.clone();
+          let ch = channel_id.clone();
+          let req = requester_id.clone();
+          let dl = downloads_before.clone();
+          tokio::spawn(async move {
+            mgr.discord_watch_job(a, gid, member, msg_id, ch, req, started_ms, dl)
+              .await;
+          });
+        }
+      }
+      Err(e) => {
+        self.discord_send_plain(&channel_id, &format!("⚠️ {e}")).await;
+      }
+    }
+  }
+
 }

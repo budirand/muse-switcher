@@ -686,6 +686,125 @@ pub struct DownloadItemRecord {
   pub updated_at_ms: i64,
 }
 
+
+/// Discord Bridge plugin config. Tokens are stored AES-256-GCM
+/// encrypted (enc:v1:...) with a local key file; never exported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordChannelMapping {
+  pub channel_id: String,
+  #[serde(default)]
+  pub member_aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordBridgeConfig {
+  #[serde(default)]
+  pub bot_token_enc: String,
+  #[serde(default)]
+  pub channel_id: String,
+  #[serde(default)]
+  pub group_id: String,
+  #[serde(default = "default_true")]
+  pub streaming: bool,
+  #[serde(default = "default_true")]
+  pub notify_on_complete: bool,
+  #[serde(default = "default_notify_threshold")]
+  pub notify_threshold_secs: i64,
+  #[serde(default)]
+  pub channel_mappings: Vec<DiscordChannelMapping>,
+  /// member key_id ("muse:<accountId>") -> encrypted bot token
+  #[serde(default)]
+  pub member_bot_tokens_enc: HashMap<String, String>,
+  /// member key_id (or "semua") -> Discord role id
+  #[serde(default)]
+  pub role_ids: HashMap<String, String>,
+  #[serde(default)]
+  pub guild_id: String,
+  #[serde(default)]
+  pub auto_connect: bool,
+}
+
+fn default_notify_threshold() -> i64 { 60 }
+
+impl Default for DiscordBridgeConfig {
+  fn default() -> Self {
+    Self {
+      bot_token_enc: String::new(),
+      channel_id: String::new(),
+      group_id: String::new(),
+      streaming: true,
+      notify_on_complete: true,
+      notify_threshold_secs: 60,
+      channel_mappings: Vec::new(),
+      member_bot_tokens_enc: HashMap::new(),
+      role_ids: HashMap::new(),
+      guild_id: String::new(),
+      auto_connect: false,
+    }
+  }
+}
+
+/// Redacted config view sent to the renderer (no token material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordBridgeConfigView {
+  pub has_bot_token: bool,
+  pub channel_id: String,
+  pub group_id: String,
+  pub streaming: bool,
+  pub notify_on_complete: bool,
+  pub notify_threshold_secs: i64,
+  pub channel_mappings: Vec<DiscordChannelMapping>,
+  pub member_bot_token_keys: Vec<String>,
+  pub role_ids: HashMap<String, String>,
+  pub guild_id: String,
+  pub auto_connect: bool,
+}
+
+impl DiscordBridgeConfig {
+  pub fn view(&self) -> DiscordBridgeConfigView {
+    DiscordBridgeConfigView {
+      has_bot_token: !self.bot_token_enc.is_empty(),
+      channel_id: self.channel_id.clone(),
+      group_id: self.group_id.clone(),
+      streaming: self.streaming,
+      notify_on_complete: self.notify_on_complete,
+      notify_threshold_secs: self.notify_threshold_secs,
+      channel_mappings: self.channel_mappings.clone(),
+      member_bot_token_keys: self.member_bot_tokens_enc.keys().cloned().collect(),
+      role_ids: self.role_ids.clone(),
+      guild_id: self.guild_id.clone(),
+      auto_connect: self.auto_connect,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordBridgeState {
+  pub status: String, // disconnected | connecting | connected | error
+  pub bot_username: Option<String>,
+  pub bot_user_id: Option<String>,
+  pub member_bots: HashMap<String, String>, // member key_id -> "username (id)" / status
+  pub log: Vec<String>,
+  pub error: Option<String>,
+}
+
+impl Default for DiscordBridgeState {
+  fn default() -> Self {
+    Self {
+      status: "disconnected".into(),
+      bot_username: None,
+      bot_user_id: None,
+      member_bots: HashMap::new(),
+      log: Vec::new(),
+      error: None,
+    }
+  }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MuseStoreFile {
@@ -712,6 +831,9 @@ pub struct MuseStoreFile {
   /// only: not part of any backup/sync payload.
   #[serde(default)]
   pub auto_approve_log: Vec<AutoApproveLogEntry>,
+  /// Discord Bridge config (encrypted tokens). Local only.
+  #[serde(default)]
+  pub discord_bridge: DiscordBridgeConfig,
 }
 
 fn default_store_ver() -> i32 {
@@ -748,6 +870,8 @@ pub struct ManagerSnapshot {
   pub downloads: Vec<DownloadItemRecord>,
   pub relay_state: RelayState,
   pub auto_approve_log: Vec<AutoApproveLogEntry>,
+  pub discord_config: DiscordBridgeConfigView,
+  pub discord_state: DiscordBridgeState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1043,6 +1167,22 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       bundled_skills: None,
       updated_at_ms: ts,
     },
+    PluginRecord {
+      id: "builtin-discord-bridge".into(),
+      name: "Discord Bridge".into(),
+      version: "1.0.0".into(),
+      description: "Connect a Discord channel to your Muse group chat. Mention members with @roles, split tasks per mention, stream replies via webhook, control with !commands, multi-channel and per-member bots.".into(),
+      author: "Muse Switcher".into(),
+      builtin: true,
+      enabled: false,
+      category: "connector".into(),
+      config: HashMap::new(),
+      custom_css: None,
+      slash_commands: None,
+      webhooks: None,
+      bundled_skills: None,
+      updated_at_ms: ts,
+    },
   ]
 }
 
@@ -1056,6 +1196,11 @@ pub fn ensure_builtin_plugins(existing: Vec<PluginRecord>) -> Vec<PluginRecord> 
   for def in defaults {
     if let Some(mut prev) = by_id.remove(&def.id) {
       prev.builtin = true;
+      prev.name = def.name.clone();
+      prev.description = def.description.clone();
+      prev.version = def.version.clone();
+      prev.author = def.author.clone();
+      prev.category = def.category.clone();
       for (k, v) in def.config {
         prev.config.entry(k).or_insert(v);
       }
@@ -1173,6 +1318,7 @@ pub fn create_default_store() -> MuseStoreFile {
     site_adapter_overrides: vec![],
     settings: AppSettings::default(),
     auto_approve_log: vec![],
+    discord_bridge: DiscordBridgeConfig::default(),
   }
 }
 

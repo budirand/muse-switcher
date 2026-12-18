@@ -1,5 +1,6 @@
 import qrcode from "qrcode-generator";
 import { evaluateAccountQuota, formatRemainingExpiry } from "../shared/quota";
+import { accountShortName } from "../shared/group-engine";
 import { BUILTIN_SKILL_PRESETS, SAMPLE_CUSTOM_PLUGIN_MANIFEST } from "../shared/skills-plugins";
 import type {
   AppSection,
@@ -1792,7 +1793,7 @@ function renderDiscordStage(): string {
       const botInfo = st?.memberBots?.[key];
       return `
         <div class="field">
-          <label>Bot token for @${esc(acc.alias)} ${has ? "(saved)" : ""} ${botInfo ? `· ${esc(botInfo)}` : ""}</label>
+          <label>Bot token for @${esc(accountShortName(acc))} ${has ? "(saved)" : ""} ${botInfo ? `· ${esc(botInfo)}` : ""}</label>
           <input class="input" type="password" data-discord-member-token="${esc(key)}"
             placeholder="${has ? "•••••••• (leave empty to keep, __CLEAR__ to remove)" : "Optional: separate bot for this Muse"}"
             value="${esc(form.memberTokens[key] || "")}" autocomplete="off" />

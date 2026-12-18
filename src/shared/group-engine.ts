@@ -543,3 +543,56 @@ export function accountShortName(acc: {
   const local = alias.split("@")[0];
   return local || alias || "Muse";
 }
+
+/**
+ * Remote group-management commands for the Discord/Telegram bridges:
+ * /grup (list), /grup <name> (switch), /grup-baru <name> (create),
+ * /grup-rename <name>. Telegram's command menu cannot contain "-",
+ * so grup_baru / grup_rename are accepted as aliases everywhere.
+ * Mirrored by parse_group_command / resolve_group_by_name in
+ * windows/src-tauri/src/manager.rs.
+ */
+export type GroupCommandAction = "list" | "switch" | "create" | "rename";
+
+export function parseGroupCommand(
+  text: string
+): { action: GroupCommandAction; arg: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("!") && !trimmed.startsWith("/")) return null;
+  const body = trimmed.slice(1);
+  const match = body.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  if (!match) return null;
+  // Strip a Telegram @botname suffix: /grup@musehra_bot
+  const name = match[1].split("@")[0].toLowerCase().replace(/_/g, "-");
+  const arg = (match[2] || "").trim();
+  if (name === "grup" || name === "group") {
+    return { action: arg ? "switch" : "list", arg };
+  }
+  if (name === "grup-baru" || name === "group-baru" || name === "grupbaru") {
+    return { action: "create", arg };
+  }
+  if (name === "grup-rename" || name === "group-rename") {
+    return { action: "rename", arg };
+  }
+  return null;
+}
+
+/**
+ * Resolve a group by name: exact case-insensitive match first, then a
+ * unique partial (substring) match. Multiple candidates are ambiguous
+ * so the caller can list them instead of guessing.
+ */
+export function resolveGroupByName<T extends { name: string }>(
+  groups: T[],
+  query: string
+): { status: "found"; group: T } | { status: "ambiguous"; candidates: T[] } | { status: "none" } {
+  const q = query.trim().toLowerCase();
+  if (!q) return { status: "none" };
+  const exact = groups.filter((g) => g.name.trim().toLowerCase() === q);
+  if (exact.length === 1) return { status: "found", group: exact[0] };
+  if (exact.length > 1) return { status: "ambiguous", candidates: exact };
+  const partial = groups.filter((g) => g.name.toLowerCase().includes(q));
+  if (partial.length === 1) return { status: "found", group: partial[0] };
+  if (partial.length > 1) return { status: "ambiguous", candidates: partial };
+  return { status: "none" };
+}

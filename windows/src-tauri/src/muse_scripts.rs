@@ -2430,9 +2430,33 @@ pub fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str, member_ali
         };
         const escRe = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const cleanChrome = (txt) => {
-          let s = (txt || '')
+          const normChrome = (line) => (line || '').trim().replace(/[.\u2026\s]+$/g, '').toLowerCase();
+          const isChromeLine = (line) => {
+            const t = normChrome(line);
+            return t === '' || /^(?:muse|connected|approvals history|approvals|idle|copy|copy code|regenerate|retry|share|edit|like|dislike|消息|已连接|已阅读|检查下载|复制|重新生成|重试|分享|编辑|use your browser on another device)$/.test(t)
+              || t === 'let muse use the chrome extension on windows? muse will be able to open and read pages, click, and type there'
+              || /^(?:allowed|denied|approved|rejected|always allowed|site always allowed) \u00b7 (?:just now|\d+[smhdw](?: ago)?|\d+ (?:seconds?|minutes?|hours?|days?|weeks?) ago|an? (?:minute|hour|day|week) ago)$/.test(t)
+              || /^share info with \S+$/.test(t)
+              || /^muse wants to check whether .+$/.test(t);
+          };
+          const stripChromeBlock = (value) => {
+            const lines = (value || '').trimEnd().split(/\r?\n/);
+            const anchor = lines.findIndex((line, i) => {
+              const t = normChrome(line);
+              return t === 'approvals history' || t === 'approvals'
+                || t === 'use your browser on another device'
+                || /^share info with \S+$/.test(t)
+                || (t === 'muse' && normChrome(lines[i + 1] || '') === 'connected');
+            });
+            const kept = anchor >= 0
+              ? lines.slice(0, anchor).concat(lines.slice(anchor).filter((line) => !isChromeLine(line)))
+              : lines;
+            while (kept.length > 0 && isChromeLine(kept[kept.length - 1])) kept.pop();
+            return kept.join('\n').trim();
+          };
+          let s = stripChromeBlock((txt || '')
             .replace(/(\r?\n\s*(复制|Copy|Copy code|Regenerate|重新生成|重试|Retry|Share|分享|Edit|编辑|Like|Dislike)\s*)+$/gi, '')
-            .trim();
+            .trim());
           if (isTransientProgressOnly(s)) { statusBusy = true; if (!progressText) progressText = s; return ''; }
           if (isTransientStatusText(s)) { if (!isIdleOnlyStatus(s) && !extraIdleRe.test(s)) statusBusy = true; return ''; }
           const leadStatusRe = /^(?:(?:Muse)\s*\r?\n+|(?:正在预热|预热中|空闲中|仍在发送中|发送中|正在搜索网页|正在联网搜索|正在搜索|搜索中|正在思考|思考中|读取中|解析中|处理中|生成中|正在[^\r\n。！？!?]{1,28}[。….]?|已(?:搜索|阅读|读取|检索|解析)[^\r\n]{0,20}[。….]?|Thinking[.\s]*|Searching[.\s]*|Reading[.\s]*|Thought for \d+s?)\s*\r?\n+)+/i;
@@ -2453,7 +2477,7 @@ pub fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str, member_ali
           }
           if (isTransientProgressOnly(s)) { statusBusy = true; if (!progressText) progressText = s; return ''; }
           if (isTransientStatusText(s)) { if (!isIdleOnlyStatus(s) && !extraIdleRe.test(s)) statusBusy = true; return ''; }
-          return s;
+          return stripChromeBlock(s);
         };
 
         const normWs = (s) => (s || '').replace(/\s+/g, ' ').trim();

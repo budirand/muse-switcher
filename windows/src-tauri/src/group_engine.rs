@@ -199,10 +199,10 @@ pub fn parse_at_mentions(text: &str, eligible: &[EligibleMember]) -> ParsedMenti
   ParsedMentions { keys, channels, mention_all }
 }
 
-/// Strip scraped muse.ai UI chrome lines (exact standalone lines in the
-/// trailing block, e.g. "Muse\nConnected\nApprovals history") from a
-/// reply. Only exact whole-line matches at the end are removed, so
-/// legitimate content mentioning these words is untouched. Mirrors
+/// Strip scraped muse.ai UI chrome, including the profile/approvals
+/// block and browser-permission entries that can follow it. Only exact
+/// standalone known lines are removed, so legitimate sentences that
+/// mention these phrases are untouched. Mirrors
 /// stripUiChrome in src/shared/group-engine.ts.
 pub fn strip_ui_chrome(text: &str) -> String {
   const CHROME: &[&str] = &[
@@ -210,18 +210,79 @@ pub fn strip_ui_chrome(text: &str) -> String {
     "copy", "copy code", "regenerate", "retry", "share", "edit",
     "like", "dislike", "消息", "已连接", "已阅读", "检查下载",
     "复制", "重新生成", "重试", "分享", "编辑",
+    "use your browser on another device",
+    "let muse use the chrome extension on windows? muse will be able to open and read pages, click, and type there",
   ];
-  let mut lines: Vec<&str> = text.trim_end().lines().collect();
-  while let Some(last) = lines.last() {
-    let t = last
+  fn norm(line: &str) -> String {
+    line
       .trim()
       .trim_end_matches(|c: char| c == '.' || c == '…' || c.is_whitespace())
-      .to_lowercase();
-    if t.is_empty() || CHROME.contains(&t.as_str()) {
-      lines.pop();
-    } else {
-      break;
+      .to_lowercase()
+  }
+  fn is_approval_result(t: &str) -> bool {
+    let Some((status, when)) = t.split_once(" · ") else { return false };
+    if !matches!(
+      status,
+      "allowed" | "denied" | "approved" | "rejected" | "always allowed" | "site always allowed"
+    ) {
+      return false;
     }
+    if when == "just now" {
+      return true;
+    }
+    let when = when.strip_suffix(" ago").unwrap_or(when);
+    if let Some((num, unit)) = when.split_once(' ') {
+      return !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+        && matches!(
+          unit,
+          "second" | "seconds" | "minute" | "minutes" | "hour" | "hours" | "day" | "days"
+            | "week" | "weeks"
+        );
+    }
+    if matches!(when, "a minute" | "an hour" | "a day" | "a week") {
+      return true;
+    }
+    let mut chars = when.chars();
+    match chars.next_back() {
+      Some(unit) if matches!(unit, 's' | 'm' | 'h' | 'd' | 'w') => {
+        let num = &when[..when.len() - unit.len_utf8()];
+        !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+      }
+      _ => false,
+    }
+  }
+  fn is_chrome(line: &str) -> bool {
+    let t = norm(line);
+    t.is_empty()
+      || CHROME.contains(&t.as_str())
+      || is_approval_result(&t)
+      || (t.starts_with("share info with ")
+        && t["share info with ".len()..].split_whitespace().count() == 1)
+      || t.starts_with("muse wants to check whether ")
+  }
+  fn is_anchor(lines: &[&str], i: usize) -> bool {
+    let t = norm(lines[i]);
+    matches!(
+      t.as_str(),
+      "approvals history" | "approvals" | "use your browser on another device"
+    ) || (t.starts_with("share info with ")
+      && t["share info with ".len()..].split_whitespace().count() == 1)
+      || (t == "muse" && lines.get(i + 1).is_some_and(|next| norm(next) == "connected"))
+  }
+
+  let mut lines: Vec<&str> = text.trim_end().lines().collect();
+  if let Some(anchor) = (0..lines.len()).find(|&i| is_anchor(&lines, i)) {
+    let tail: Vec<&str> = lines[anchor..]
+      .iter()
+      .copied()
+      .filter(|line| !is_chrome(line))
+      .collect();
+    lines.truncate(anchor);
+    lines.extend(tail);
+  }
+  while lines.last().is_some_and(|last| is_chrome(last)) {
+    lines.pop();
   }
   lines.join("\n").trim_end().to_string()
 }

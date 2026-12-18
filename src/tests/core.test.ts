@@ -299,7 +299,11 @@ describe("Skills (SKILL.md) & Plugins management", () => {
         })
       )
     );
-    assert.equal(createDefaultBuiltinPlugins().length, 5);
+    assert.equal(createDefaultBuiltinPlugins().length, 6);
+    const discord = createDefaultBuiltinPlugins().find((p) => p.id === "builtin-discord-bridge");
+    assert.equal(discord?.name, "Discord Bridge");
+    assert.equal(discord?.builtin, true);
+    assert.equal(discord?.enabled, false);
   });
 });
 

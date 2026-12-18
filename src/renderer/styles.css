@@ -2983,3 +2983,16 @@ code {
   background: var(--primary-soft);
   color: var(--primary);
 }
+
+.discord-log {
+  background: var(--surface-muted, rgba(127,127,127,0.08));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

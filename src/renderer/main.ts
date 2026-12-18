@@ -733,7 +733,7 @@ function renderSidebarDownloadPill(): string {
 }
 
 function sectionHasSidebar(sec: AppSection): boolean {
-  return sec === "dashboard" || sec === "accounts" || sec === "groups" || sec === "skills_plugins";
+  return sec === "dashboard" || sec === "accounts" || sec === "groups" || sec === "skills_plugins" || sec === "discord";
 }
 
 // ------------------------------------------------------------------ Unified Top Bar
@@ -789,6 +789,8 @@ function renderTopBar(): string {
         : skillsTab === "plugins"
           ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("installPlugin", languagePref)}</button>`
           : `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.refresh} ${bi("盘点当前账号", "Audit Active Account")}</button>`;
+  } else if (sec === "discord") {
+    primaryCta = `<button class="btn sm" id="btn-back-workspace" data-no-drag="1">${t("backWorkspace", languagePref)}</button>`;
   } else if (sec === "sync" || sec === "settings") {
     primaryCta = `<button class="btn sm" id="btn-back-workspace" data-no-drag="1">${t("backWorkspace", languagePref)}</button>`;
   }
@@ -837,6 +839,15 @@ function renderTopBar(): string {
           ${ICO.puzzle}
           <span>${t("navSkills", languagePref)}</span>
         </button>
+        ${
+          discordPluginEnabled()
+            ? `<button class="nav-pill ${sec === "discord" ? "active" : ""}" data-nav="discord">
+          ${ICO.messageCircle}
+          <span>Discord</span>
+          ${snapshot.discordState?.status === "connected" ? `<span class="nav-count">●</span>` : ""}
+        </button>`
+            : ""
+        }
       </nav>
 
       <div class="topbar-right">
@@ -1281,10 +1292,18 @@ function renderSidebar(): string {
           <span class="sidebar-nav-left">${ICO.sync}<span>${bi("跨号能力同步", "Skill & MCP Sync")}</span></span>
           <span class="badge muted">${sharedCapabilities.length}</span>
         </button>
-        <button class="sidebar-nav-item ${skillsTab === "plugins" ? "active" : ""}" data-sp-tab="plugins">
+        <button class="sidebar-nav-item ${skillsTab === "plugins" && snapshot.activeSection !== "discord" ? "active" : ""}" data-sp-tab="plugins">
           <span class="sidebar-nav-left">${ICO.puzzle}<span>${bi("Muse 插件管理", "Plugins")}</span></span>
           <span class="badge muted">${enabledPlugins}/${snapshot.plugins.length}</span>
         </button>
+        ${
+          discordPluginEnabled()
+            ? `<button class="sidebar-nav-item ${snapshot.activeSection === "discord" ? "active" : ""}" data-nav="discord">
+          <span class="sidebar-nav-left">${ICO.messageCircle}<span>Discord</span></span>
+          <span class="badge ${snapshot.discordState?.status === "connected" ? "ok" : "muted"}">${snapshot.discordState?.status || "disconnected"}</span>
+        </button>`
+            : ""
+        }
         <div class="divider-h"></div>
         <span class="sidebar-section-title" style="padding:2px 4px">${bi("快捷操作", "Quick Actions")}</span>
         <button class="btn sm" id="btn-new-skill" style="justify-content:flex-start">${ICO.plus} ${bi("新建自定义 Skill", "New Custom Skill")}</button>
@@ -1705,6 +1724,206 @@ function renderGroupStage(): string {
   `;
 }
 
+
+// ------------------------------------------------------------------ Discord Bridge
+
+interface DiscordFormState {
+  dirty: boolean;
+  botToken: string;
+  channelId: string;
+  groupId: string;
+  streaming: boolean;
+  notifyOnComplete: boolean;
+  notifyThresholdSecs: number;
+  mappingsText: string;
+  memberTokens: Record<string, string>;
+}
+
+let discordForm: DiscordFormState | null = null;
+
+function discordPluginEnabled(): boolean {
+  return Boolean(
+    snapshot?.plugins.some((p) => p.id === "builtin-discord-bridge" && p.enabled)
+  );
+}
+
+function syncDiscordForm(): DiscordFormState {
+  const cfg = snapshot?.discordConfig;
+  if (!discordForm || !discordForm.dirty) {
+    discordForm = {
+      dirty: false,
+      botToken: "",
+      channelId: cfg?.channelId || "",
+      groupId: cfg?.groupId || "",
+      streaming: cfg?.streaming !== false,
+      notifyOnComplete: cfg?.notifyOnComplete !== false,
+      notifyThresholdSecs: cfg?.notifyThresholdSecs ?? 60,
+      mappingsText: (cfg?.channelMappings || [])
+        .map((m) => `${m.channelId}|${m.memberAliases.join(",")}`)
+        .join("\n"),
+      memberTokens: {},
+    };
+  }
+  return discordForm;
+}
+
+function renderDiscordStage(): string {
+  if (!snapshot) return `<main class="stage"></main>`;
+  const form = syncDiscordForm();
+  const cfg = snapshot.discordConfig;
+  const st = snapshot.discordState;
+  const status = st?.status || "disconnected";
+  const statusBadge =
+    status === "connected"
+      ? `<span class="badge ok">Connected${st?.botUsername ? ` as ${esc(st.botUsername)}` : ""}</span>`
+      : status === "connecting"
+        ? `<span class="badge warn">Connecting…</span>`
+        : `<span class="badge muted">Disconnected</span>`;
+  const groupOpts = snapshot.groupChats
+    .map(
+      (g) =>
+        `<option value="${esc(g.id)}" ${form.groupId === g.id ? "selected" : ""}>${esc(g.name)}</option>`
+    )
+    .join("");
+  const memberRows = snapshot.accounts
+    .map((acc) => {
+      const key = `muse:${acc.id}`;
+      const has = cfg?.memberBotTokenKeys.includes(key);
+      const botInfo = st?.memberBots?.[key];
+      return `
+        <div class="field">
+          <label>Bot token for @${esc(acc.alias)} ${has ? "(saved)" : ""} ${botInfo ? `· ${esc(botInfo)}` : ""}</label>
+          <input class="input" type="password" data-discord-member-token="${esc(key)}"
+            placeholder="${has ? "•••••••• (leave empty to keep, __CLEAR__ to remove)" : "Optional: separate bot for this Muse"}"
+            value="${esc(form.memberTokens[key] || "")}" autocomplete="off" />
+        </div>`;
+    })
+    .join("");
+  const logText = (st?.log || []).slice(-60).join("\n");
+  return `
+    <main class="stage">
+      <div class="subbar">
+        <span class="subbar-title">${ICO.messageCircle} Discord Bridge</span>
+        ${statusBadge}
+        <div class="spacer"></div>
+        <button class="btn sm" id="btn-discord-sync-roles">Sync @roles</button>
+        ${
+          status === "connected" || status === "connecting"
+            ? `<button class="btn sm" id="btn-discord-disconnect">Disconnect</button>`
+            : `<button class="btn sm primary" id="btn-discord-connect">Connect</button>`
+        }
+      </div>
+      <div class="stage-body">
+        <div class="centered-canvas">
+          <div class="panel-card" style="padding:16px">
+            <div class="panel-card-title">Main bot & group channel</div>
+            <div class="panel-card-desc" style="margin-bottom:12px">
+              One bot, one group channel. Mention members with @roles (run Sync @roles once),
+              @semua for everyone. Commands: !daftar · !kuota · !syncroles · !stop @member · !baru @member.
+              Tokens are stored encrypted on this device only.
+            </div>
+            <div class="field">
+              <label>Bot Token ${cfg?.hasBotToken ? "(saved)" : ""}</label>
+              <input class="input" id="discord-bot-token" type="password" autocomplete="off"
+                placeholder="${cfg?.hasBotToken ? "•••••••• (leave empty to keep, __CLEAR__ to remove)" : "Paste bot token from Discord Developer Portal"}"
+                value="${esc(form.botToken)}" />
+            </div>
+            <div class="field-row" style="gap:12px;align-items:flex-end">
+              <div class="field" style="flex:1">
+                <label>Channel ID</label>
+                <input class="input" id="discord-channel-id" placeholder="e.g. 123456789012345678" value="${esc(form.channelId)}" />
+              </div>
+              <div class="field" style="flex:1">
+                <label>Group chat</label>
+                <select class="select" id="discord-group-id">
+                  <option value="">Active / first group</option>
+                  ${groupOpts}
+                </select>
+              </div>
+            </div>
+            <div class="field-row" style="gap:18px;flex-wrap:wrap;margin-top:6px">
+              <label class="hint-text"><input type="checkbox" id="discord-streaming" ${form.streaming ? "checked" : ""} /> Streaming replies (edit every ~2.5s)</label>
+              <label class="hint-text"><input type="checkbox" id="discord-notify" ${form.notifyOnComplete ? "checked" : ""} /> Ping requester when done</label>
+              <label class="hint-text">after
+                <input class="input" id="discord-notify-threshold" type="number" min="0" max="3600" style="width:76px;display:inline-block;padding:3px 7px" value="${form.notifyThresholdSecs}" /> seconds
+              </label>
+            </div>
+            <div class="field" style="margin-top:10px">
+              <label>Multi-channel mappings (one per line: channelId|alias1,alias2 — empty aliases = all members)</label>
+              <textarea class="textarea mono" id="discord-mappings" rows="3" placeholder="123456789012345678|mio,yer">${esc(form.mappingsText)}</textarea>
+            </div>
+            <div class="card-actions">
+              <button class="btn primary" id="btn-discord-save">Save settings</button>
+              <span class="hint-text">Save first, then Connect. Bot needs Message Content Intent + View Channel, Send Messages, Read Message History, Manage Webhooks, Manage Roles.</span>
+            </div>
+          </div>
+          <div class="panel-card" style="padding:16px;margin-top:14px">
+            <div class="panel-card-title">Separate bot per Muse (optional)</div>
+            <div class="panel-card-desc" style="margin-bottom:12px">
+              Give a member its own bot so @mentions are real user mentions and replies come from that bot.
+              Each bot must be invited to the server with the same permissions.
+            </div>
+            ${memberRows || `<div class="hint-text">No accounts yet.</div>`}
+          </div>
+          <div class="panel-card" style="padding:16px;margin-top:14px">
+            <div class="panel-card-title">Status & log</div>
+            ${st?.error ? `<div class="notice-bar error" style="margin:8px 0">${esc(st.error)}</div>` : ""}
+            <pre class="discord-log">${esc(logText || "No log yet.")}</pre>
+          </div>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
+function readDiscordFormFromDom(): void {
+  const form = syncDiscordForm();
+  const val = (id: string) =>
+    (document.getElementById(id) as HTMLInputElement | null)?.value ?? "";
+  form.botToken = val("discord-bot-token");
+  form.channelId = val("discord-channel-id");
+  form.groupId = (document.getElementById("discord-group-id") as HTMLSelectElement | null)?.value || "";
+  form.streaming = Boolean((document.getElementById("discord-streaming") as HTMLInputElement | null)?.checked);
+  form.notifyOnComplete = Boolean((document.getElementById("discord-notify") as HTMLInputElement | null)?.checked);
+  form.notifyThresholdSecs = Number(val("discord-notify-threshold") || 60);
+  form.mappingsText = (document.getElementById("discord-mappings") as HTMLTextAreaElement | null)?.value || "";
+  document.querySelectorAll<HTMLInputElement>("[data-discord-member-token]").forEach((el) => {
+    form.memberTokens[el.dataset.discordMemberToken!] = el.value;
+  });
+  form.dirty = true;
+}
+
+async function saveDiscordForm(): Promise<void> {
+  readDiscordFormFromDom();
+  const form = syncDiscordForm();
+  const channelMappings = form.mappingsText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [channelId, aliases] = line.split("|");
+      return {
+        channelId: (channelId || "").trim(),
+        memberAliases: (aliases || "")
+          .split(",")
+          .map((a) => a.trim())
+          .filter(Boolean),
+      };
+    })
+    .filter((m) => m.channelId);
+  await api.updateDiscordConfig({
+    botToken: form.botToken,
+    channelId: form.channelId,
+    groupId: form.groupId,
+    streaming: form.streaming,
+    notifyOnComplete: form.notifyOnComplete,
+    notifyThresholdSecs: form.notifyThresholdSecs,
+    channelMappings,
+    memberBotTokens: form.memberTokens,
+  });
+  if (discordForm) discordForm.dirty = false;
+}
+
 function renderSkillsPluginsStage(): string {
   if (!snapshot) return `<main class="stage"></main>`;
 
@@ -1933,6 +2152,7 @@ function renderSkillsPluginsStage(): string {
               pl.id === "builtin-auto-approve" ||
               pl.id === "builtin-custom-theme-css" ||
               pl.id === "builtin-quota-keepalive" ||
+              pl.id === "builtin-discord-bridge" ||
               !pl.builtin
                 ? `<button class="btn xs" data-config-plugin="${esc(pl.id)}">${ICO.sliders} Configure</button>`
                 : ""
@@ -3311,6 +3531,7 @@ function render(): void {
   else if (snapshot.activeSection === "accounts") stageHtml = renderAccountsStage();
   else if (snapshot.activeSection === "groups") stageHtml = renderGroupStage();
   else if (snapshot.activeSection === "skills_plugins") stageHtml = renderSkillsPluginsStage();
+  else if (snapshot.activeSection === "discord") stageHtml = renderDiscordStage();
   else if (snapshot.activeSection === "sync") stageHtml = renderSyncStage();
   else stageHtml = renderSettingsStage();
 
@@ -4448,6 +4669,10 @@ function bindEvents(): void {
     el.onclick = () => {
       const pl = snapshot?.plugins.find((p) => p.id === el.dataset.configPlugin);
       if (!pl) return;
+      if (pl.id === "builtin-discord-bridge") {
+        void runAction(() => api.setSection("discord"));
+        return;
+      }
       void openModal({
         kind: "plugin_config",
         pluginId: pl.id,
@@ -4479,6 +4704,35 @@ function bindEvents(): void {
       void runAction(() => api.runPluginWebhook(pid, wid, inp?.value || ""));
     };
   });
+
+  document.getElementById("btn-discord-save")?.addEventListener("click", () => {
+    void runAction(async () => {
+      await saveDiscordForm();
+    }, "Discord Bridge settings saved");
+  });
+  document.getElementById("btn-discord-connect")?.addEventListener("click", () => {
+    void runAction(async () => {
+      await saveDiscordForm();
+      await api.discordConnect();
+    }, "Connecting to Discord…");
+  });
+  document.getElementById("btn-discord-disconnect")?.addEventListener("click", () => {
+    void runAction(() => api.discordDisconnect(), "Discord disconnected");
+  });
+  document.getElementById("btn-discord-sync-roles")?.addEventListener("click", () => {
+    void runAction(async () => {
+      await saveDiscordForm();
+      await api.discordSyncRoles();
+    });
+  });
+  document
+    .querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+      "#discord-bot-token,#discord-channel-id,#discord-group-id,#discord-streaming,#discord-notify,#discord-notify-threshold,#discord-mappings,[data-discord-member-token]"
+    )
+    .forEach((el) => {
+      el.addEventListener("input", () => readDiscordFormFromDom());
+      el.addEventListener("change", () => readDiscordFormFromDom());
+    });
 
   const syncPassInp = document.getElementById("sync-passphrase") as HTMLInputElement | null;
   if (syncPassInp) {

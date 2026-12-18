@@ -158,6 +158,20 @@ export interface MuseDesktopApi {
   attachSkillToGroup: (skillId: string, groupId: string) => Promise<ManagerSnapshot>;
 
   togglePlugin: (pluginId: string, enabled: boolean) => Promise<ManagerSnapshot>;
+  updateDiscordConfig: (payload: {
+    botToken?: string;
+    channelId?: string;
+    groupId?: string;
+    streaming?: boolean;
+    notifyOnComplete?: boolean;
+    notifyThresholdSecs?: number;
+    autoConnect?: boolean;
+    channelMappings?: Array<{ channelId: string; memberAliases: string[] }>;
+    memberBotTokens?: Record<string, string>;
+  }) => Promise<ManagerSnapshot>;
+  discordConnect: () => Promise<ManagerSnapshot>;
+  discordDisconnect: () => Promise<ManagerSnapshot>;
+  discordSyncRoles: () => Promise<ManagerSnapshot>;
   updatePluginConfig: (
     pluginId: string,
     config: Record<string, unknown>,
@@ -322,6 +336,10 @@ export function createNativeMuseApi(): MuseDesktopApi {
     attachSkillToGroup: (skillId, groupId) => invoke("attachSkillToGroup", skillId, groupId),
 
     togglePlugin: (pluginId, enabled) => invoke("togglePlugin", pluginId, enabled),
+    updateDiscordConfig: (payload) => invoke("updateDiscordConfig", payload),
+    discordConnect: () => invoke("discordConnect"),
+    discordDisconnect: () => invoke("discordDisconnect"),
+    discordSyncRoles: () => invoke("discordSyncRoles"),
     updatePluginConfig: (pluginId, config, customCss) =>
       invoke("updatePluginConfig", pluginId, config, customCss),
     installCustomPlugin: (rawJson) => invoke("installCustomPlugin", rawJson),

@@ -1973,6 +1973,7 @@ interface TelegramFormState {
   streaming: boolean;
   notifyOnComplete: boolean;
   notifyThresholdSecs: number;
+  memberTokens: Record<string, string>;
 }
 
 let telegramForm: TelegramFormState | null = null;
@@ -1992,6 +1993,7 @@ function syncTelegramForm(): TelegramFormState {
       streaming: cfg?.streaming !== false,
       notifyOnComplete: cfg?.notifyOnComplete !== false,
       notifyThresholdSecs: cfg?.notifyThresholdSecs ?? 60,
+      memberTokens: {},
     };
   }
   return telegramForm;
@@ -2014,6 +2016,20 @@ function renderTelegramStage(): string {
       (g) =>
         `<option value="${esc(g.id)}" ${form.groupId === g.id ? "selected" : ""}>${esc(g.name)}</option>`
     )
+    .join("");
+  const memberRows = snapshot.accounts
+    .map((acc) => {
+      const key = `muse:${acc.id}`;
+      const has = cfg?.memberBotTokenKeys?.includes(key);
+      const username = st?.memberBots?.[key] || (cfg?.memberBotUsernames?.[key] ? `@${cfg.memberBotUsernames[key]}` : "");
+      return `
+        <div class="field">
+          <label>Bot token for @${esc(accountShortName(acc))} ${has ? "(saved)" : ""} ${username ? `· ${esc(username)}` : ""}</label>
+          <input class="input" type="password" data-telegram-member-token="${esc(key)}"
+            placeholder="${has ? "•••••••• (leave empty to keep, __CLEAR__ to remove)" : "Optional: separate @BotFather bot for this Muse"}"
+            value="${esc(form.memberTokens[key] || "")}" autocomplete="off" />
+        </div>`;
+    })
     .join("");
   const logText = (st?.log || []).slice(-60).join("\n");
   return `
@@ -2071,6 +2087,17 @@ function renderTelegramStage(): string {
             </div>
           </div>
           <div class="panel-card" style="padding:16px;margin-top:14px">
+            <div class="panel-card-title">Separate bot per Muse (optional)</div>
+            <div class="panel-card-desc" style="margin-bottom:12px">
+              Give a member its own @BotFather bot so @username mentions autocomplete in Telegram
+              and replies come from that bot. Chat privately with a member bot to talk only to
+              that Muse; in a group, mention its @username (plain @shortname split tasks stay
+              with the main bot). Add each bot to the group and disable its privacy mode
+              (/setprivacy in @BotFather) for group use. Same Chat ID access control applies.
+            </div>
+            ${memberRows || `<div class="hint-text">No accounts yet.</div>`}
+          </div>
+          <div class="panel-card" style="padding:16px;margin-top:14px">
             <div class="panel-card-title">Status & log</div>
             ${st?.error ? `<div class="notice-bar error" style="margin:8px 0">${esc(st.error)}</div>` : ""}
             <pre class="discord-log">${esc(logText || "No log yet.")}</pre>
@@ -2091,6 +2118,9 @@ function readTelegramFormFromDom(): void {
   form.streaming = Boolean((document.getElementById("telegram-streaming") as HTMLInputElement | null)?.checked);
   form.notifyOnComplete = Boolean((document.getElementById("telegram-notify") as HTMLInputElement | null)?.checked);
   form.notifyThresholdSecs = Number(val("telegram-notify-threshold") || 60);
+  document.querySelectorAll<HTMLInputElement>("[data-telegram-member-token]").forEach((el) => {
+    form.memberTokens[el.dataset.telegramMemberToken!] = el.value;
+  });
   form.dirty = true;
 }
 
@@ -2104,6 +2134,7 @@ async function saveTelegramForm(): Promise<void> {
     streaming: form.streaming,
     notifyOnComplete: form.notifyOnComplete,
     notifyThresholdSecs: form.notifyThresholdSecs,
+    memberBotTokens: form.memberTokens,
   });
   if (telegramForm) telegramForm.dirty = false;
 }
@@ -4940,7 +4971,7 @@ function bindEvents(): void {
   });
   document
     .querySelectorAll<HTMLInputElement | HTMLSelectElement>(
-      "#telegram-bot-token,#telegram-chat-id,#telegram-group-id,#telegram-streaming,#telegram-notify,#telegram-notify-threshold"
+      "#telegram-bot-token,#telegram-chat-id,#telegram-group-id,#telegram-streaming,#telegram-notify,#telegram-notify-threshold,[data-telegram-member-token]"
     )
     .forEach((el) => {
       el.addEventListener("input", () => readTelegramFormFromDom());

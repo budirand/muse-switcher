@@ -183,6 +183,7 @@ export interface MuseDesktopApi {
     notifyOnComplete?: boolean;
     notifyThresholdSecs?: number;
     autoConnect?: boolean;
+    memberBotTokens?: Record<string, string>;
   }) => Promise<ManagerSnapshot>;
   telegramConnect: () => Promise<ManagerSnapshot>;
   telegramDisconnect: () => Promise<ManagerSnapshot>;

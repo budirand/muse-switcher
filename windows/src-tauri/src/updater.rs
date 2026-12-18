@@ -132,7 +132,7 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
     Ok(c) => c,
     Err(e) => {
       st.status = "error".into();
-      st.message = Some(format!("检查更新失败：{e}"));
+      st.message = Some(format!("Update check failed: {e}"));
       return st;
     }
   };
@@ -146,18 +146,18 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
     Ok(r) => r,
     Err(e) => {
       st.status = "error".into();
-      st.message = Some(format!("无法连接 GitHub Releases：{e}"));
+      st.message = Some(format!("Could not connect to GitHub Releases: {e}"));
       return st;
     }
   };
   if !resp.status().is_success() {
     st.status = "error".into();
-    st.message = Some(format!("检查更新返回 HTTP {}", resp.status().as_u16()));
+    st.message = Some(format!("Update check returned HTTP {}", resp.status().as_u16()));
     return st;
   }
   let Ok(val) = resp.json::<Value>().await else {
     st.status = "error".into();
-    st.message = Some("解析版本信息失败".into());
+    st.message = Some("Failed to parse version info".into());
     return st;
   };
   let tag = val.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -206,9 +206,9 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
     "up_to_date".into()
   };
   st.message = Some(if has_update {
-    format!("发现新版本 v{latest}")
+    format!("New version v{latest} found")
   } else {
-    format!("当前已是最新版本 v{current_version}")
+    format!("Already on the latest version v{current_version}")
   });
   st
 }
@@ -222,13 +222,13 @@ where
   F: FnMut(f64, String),
 {
   let out_path = std::env::temp_dir().join(format!("Muse-Switcher-Update-{}.exe", now_ms()));
-  let mut last_err = String::from("下载更新包失败");
+  let mut last_err = String::from("Failed to download the update package");
   let mut downloaded_ok = false;
 
   let sys_proxy = detect_system_proxy();
   for attempt in 1..=3 {
     if attempt > 1 {
-      on_progress(0.05, format!("网络波动，正在第 {attempt} 次重试下载…"));
+      on_progress(0.05, format!("Network hiccup — retrying download (attempt {attempt})…"));
       tokio::time::sleep(Duration::from_millis(900)).await;
     }
     let _ = std::fs::remove_file(&out_path);
@@ -246,12 +246,12 @@ where
     let resp = match client.get(download_url).send().await {
       Ok(r) => r,
       Err(e) => {
-        last_err = format!("下载更新包失败：{e}");
+        last_err = format!("Failed to download the update package: {e}");
         continue;
       }
     };
     if !resp.status().is_success() {
-      last_err = format!("下载返回 HTTP {}", resp.status().as_u16());
+      last_err = format!("Download returned HTTP {}", resp.status().as_u16());
       continue;
     }
     let total = resp
@@ -261,7 +261,7 @@ where
       .unwrap_or(0);
     let mut file = match File::create(&out_path) {
       Ok(f) => f,
-      Err(e) => return Err(format!("创建临时安装文件失败：{e}")),
+      Err(e) => return Err(format!("Failed to create the temporary installer file: {e}")),
     };
     let mut downloaded: i64 = 0;
     let mut stream = resp.bytes_stream();
@@ -288,7 +288,7 @@ where
           on_progress(prog, label);
         }
         Err(e) => {
-          stream_err = Some(format!("下载中断：{e}"));
+          stream_err = Some(format!("Download interrupted: {e}"));
           break;
         }
       }
@@ -302,16 +302,16 @@ where
       downloaded_ok = true;
       break;
     }
-    last_err = format!("下载文件不完整（仅 {downloaded} 字节）");
+    last_err = format!("Downloaded file is incomplete (only {downloaded} bytes)");
   }
 
   if !downloaded_ok {
     let _ = std::fs::remove_file(&out_path);
     return Err(last_err);
   }
-  on_progress(1.0, "正在启动安装程序…".into());
+  on_progress(1.0, "Starting the installer…".into());
   Command::new(&out_path)
     .spawn()
-    .map_err(|e| format!("无法启动安装程序：{e}"))?;
+    .map_err(|e| format!("Could not start the installer: {e}"))?;
   Ok(out_path)
 }

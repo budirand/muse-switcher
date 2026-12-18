@@ -78,7 +78,7 @@ pub fn normalize_account_proxy(raw: Option<&str>) -> Result<Option<String>, Stri
 pub fn parse_cookie_input(raw: &str) -> Result<Vec<CookieSpec>, String> {
   let text = raw.trim();
   if text.is_empty() {
-    return Err("Cookie 内容为空".to_string());
+    return Err("Cookie content is empty".to_string());
   }
   let mut out: Vec<CookieSpec> = Vec::new();
   if text.starts_with('[') || text.starts_with('{') {
@@ -207,7 +207,7 @@ pub fn parse_cookie_input(raw: &str) -> Result<Vec<CookieSpec>, String> {
   }
 
   if out.is_empty() {
-    return Err("未解析到有效的 Muse / Meta Cookie".to_string());
+    return Err("No valid Muse / Meta cookies found".to_string());
   }
   Ok(out)
 }
@@ -308,11 +308,11 @@ pub struct LegacyChromeAccount {
 }
 
 pub fn parse_legacy_chrome_export(raw: &str) -> Result<Vec<LegacyChromeAccount>, String> {
-  let val: Value = serde_json::from_str(raw).map_err(|_| "旧版导出 JSON 格式无效".to_string())?;
+  let val: Value = serde_json::from_str(raw).map_err(|_| "Invalid legacy export JSON format".to_string())?;
   let arr = val
     .as_array()
     .or_else(|| val.get("accounts").and_then(|a| a.as_array()))
-    .ok_or_else(|| "未在文件中找到账号数组".to_string())?;
+    .ok_or_else(|| "No account list found in the file".to_string())?;
   let mut out = Vec::new();
   for (i, item) in arr.iter().enumerate() {
     let alias = item
@@ -321,7 +321,7 @@ pub fn parse_legacy_chrome_export(raw: &str) -> Result<Vec<LegacyChromeAccount>,
       .and_then(|v| v.as_str())
       .map(|s| s.trim().to_string())
       .filter(|s| !s.is_empty())
-      .unwrap_or_else(|| format!("迁移账号 {}", i + 1));
+      .unwrap_or_else(|| format!("Migrated account {}", i + 1));
     let note = item
       .get("note")
       .and_then(|v| v.as_str())
@@ -357,9 +357,9 @@ pub fn encrypt_backup_payload(
 ) -> Result<BackupEnvelope, String> {
   let clean_pass = passphrase.trim();
   if clean_pass.len() < 4 {
-    return Err("加密口令至少需要 4 位字符".to_string());
+    return Err("Encryption passphrase must be at least 4 characters".to_string());
   }
-  let plain = serde_json::to_vec(payload).map_err(|e| format!("序列化失败: {e}"))?;
+  let plain = serde_json::to_vec(payload).map_err(|e| format!("Serialization failed: {e}"))?;
   let mut salt = [0u8; 16];
   let mut iv = [0u8; 12];
   rand::thread_rng().fill_bytes(&mut salt);
@@ -367,12 +367,12 @@ pub fn encrypt_backup_payload(
 
   let mut key = [0u8; 32];
   let _ = pbkdf2::<Hmac<Sha256>>(clean_pass.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key);
-  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化加密器失败".to_string())?;
+  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Failed to initialize encryption".to_string())?;
   let sealed = cipher
     .encrypt(Nonce::from_slice(&iv), plain.as_ref())
-    .map_err(|_| "加密备份失败".to_string())?;
+    .map_err(|_| "Failed to encrypt backup".to_string())?;
   if sealed.len() < 16 {
-    return Err("密文异常".to_string());
+    return Err("Invalid ciphertext".to_string());
   }
   let (ct, tag) = sealed.split_at(sealed.len() - 16);
   let cookie_account_count = payload
@@ -408,22 +408,22 @@ pub fn encrypt_backup_payload(
 pub fn decrypt_backup_envelope(raw: &[u8], passphrase: &str) -> Result<BackupPayload, String> {
   let clean_pass = passphrase.trim();
   if clean_pass.len() < 4 {
-    return Err("请输入至少 4 位解密口令".to_string());
+    return Err("Enter a decryption passphrase of at least 4 characters".to_string());
   }
   let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
   let env: BackupEnvelope =
-    serde_json::from_slice(stripped).map_err(|_| "备份文件格式无效".to_string())?;
+    serde_json::from_slice(stripped).map_err(|_| "Invalid backup file format".to_string())?;
   if env.format != BACKUP_FORMAT {
-    return Err("不支持的备份文件格式".to_string());
+    return Err("Unsupported backup file format".to_string());
   }
-  let salt = B64.decode(&env.salt).map_err(|_| "Salt 解码失败".to_string())?;
-  let iv = B64.decode(&env.iv).map_err(|_| "IV 解码失败".to_string())?;
-  let tag = B64.decode(&env.tag).map_err(|_| "Tag 解码失败".to_string())?;
+  let salt = B64.decode(&env.salt).map_err(|_| "Failed to decode salt".to_string())?;
+  let iv = B64.decode(&env.iv).map_err(|_| "Failed to decode IV".to_string())?;
+  let tag = B64.decode(&env.tag).map_err(|_| "Failed to decode tag".to_string())?;
   let ct = B64
     .decode(&env.ciphertext)
-    .map_err(|_| "密文解码失败".to_string())?;
+    .map_err(|_| "Failed to decode ciphertext".to_string())?;
   if iv.len() != 12 || tag.len() != 16 {
-    return Err("备份加密头无效".to_string());
+    return Err("Invalid backup encryption header".to_string());
   }
   let mut combined = Vec::with_capacity(ct.len() + tag.len());
   combined.extend_from_slice(&ct);
@@ -447,8 +447,8 @@ pub fn decrypt_backup_envelope(raw: &[u8], passphrase: &str) -> Result<BackupPay
         Err(())
       }
     })
-    .map_err(|_| "口令错误或备份文件已损坏".to_string())?;
-  serde_json::from_slice::<BackupPayload>(&plain).map_err(|e| format!("解密后内容解析失败: {e}"))
+    .map_err(|_| "Wrong passphrase or the backup file is corrupted".to_string())?;
+  serde_json::from_slice::<BackupPayload>(&plain).map_err(|e| format!("Failed to parse decrypted content: {e}"))
 }
 
 /// Proxy label safe to show anywhere: scheme://host:port, never
@@ -540,7 +540,7 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
       ok: false,
       status_code: None,
       latency_ms: 0,
-      message: "创建网络客户端失败".into(),
+      message: "Failed to create network client".into(),
     };
   };
   match client.get("https://muse.ai/").send().await {
@@ -560,7 +560,7 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
         message: if ok {
           format!("Proxy reachable · {ms} ms (HTTP {code}){auth_warning}")
         } else {
-          format!("服务端返回 HTTP {code}（{ms} ms）{auth_warning}")
+          format!("Server returned HTTP {code} ({ms} ms){auth_warning}")
         },
       }
     }
@@ -576,7 +576,7 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
 fn webdav_remote_url(cfg: &WebDavConfig) -> Result<String, String> {
   let base = cfg.url.trim().trim_end_matches('/');
   if !base.starts_with("https://") && !base.starts_with("http://") {
-    return Err("请输入有效的 WebDAV 地址（https://...）".into());
+    return Err("Enter a valid WebDAV URL (https://...)".into());
   }
   let file = if cfg.filename.trim().is_empty() {
     "muse-switcher-sync.musebackup"
@@ -589,7 +589,7 @@ fn webdav_remote_url(cfg: &WebDavConfig) -> Result<String, String> {
 pub async fn test_webdav_connection(cfg: &WebDavConfig) -> Result<WebDavTestResult, String> {
   let base = cfg.url.trim();
   if !base.starts_with("https://") && !base.starts_with("http://") {
-    return Err("请输入有效的 WebDAV 地址".into());
+    return Err("Enter a valid WebDAV URL".into());
   }
   let client = reqwest::Client::builder()
     .timeout(Duration::from_secs(12))
@@ -603,16 +603,16 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> Result<WebDavTestResu
   if !cfg.username.is_empty() {
     req = req.basic_auth(&cfg.username, Some(&cfg.password));
   }
-  let resp = req.send().await.map_err(|e| format!("WebDAV 连接失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("WebDAV connection failed: {e}"))?;
   let code = resp.status().as_u16() as i32;
   let ok = code < 400 || code == 405;
   Ok(WebDavTestResult {
     ok,
     status_code: Some(code),
     message: if ok {
-      format!("WebDAV 连接成功（HTTP {code}）")
+      format!("WebDAV connection OK (HTTP {code})")
     } else {
-      format!("WebDAV 认证或路径失败（HTTP {code}）")
+      format!("WebDAV authentication or path failed (HTTP {code})")
     },
   })
 }
@@ -637,9 +637,9 @@ pub async fn push_encrypted_webdav(
   if !cfg.username.is_empty() {
     req = req.basic_auth(&cfg.username, Some(&cfg.password));
   }
-  let resp = req.send().await.map_err(|e| format!("WebDAV 上传失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("WebDAV upload failed: {e}"))?;
   if !resp.status().is_success() {
-    return Err(format!("WebDAV 上传失败（HTTP {}）", resp.status().as_u16()));
+    return Err(format!("WebDAV upload failed (HTTP {})", resp.status().as_u16()));
   }
   Ok(WebDavPushResult {
     ok: true,
@@ -662,9 +662,9 @@ pub async fn pull_encrypted_webdav(
   if !cfg.username.is_empty() {
     req = req.basic_auth(&cfg.username, Some(&cfg.password));
   }
-  let resp = req.send().await.map_err(|e| format!("WebDAV 拉取失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("WebDAV download failed: {e}"))?;
   if !resp.status().is_success() {
-    return Err(format!("WebDAV 拉取失败（HTTP {}）", resp.status().as_u16()));
+    return Err(format!("WebDAV download failed (HTTP {})", resp.status().as_u16()));
   }
   let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
   decrypt_backup_envelope(&bytes, passphrase)

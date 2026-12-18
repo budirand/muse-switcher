@@ -39,7 +39,7 @@ pub struct BuiltGroupPrompt {
 
 pub fn evaluate_account_quota(acc: &MuseAccountRecord) -> AccountQuotaEval {
   if let Some(d) = &acc.quota_detail {
-    if d.plan_value.contains("无限") {
+    if d.plan_value.contains("无限") || d.plan_value.contains("Unlimited") {
       return AccountQuotaEval {
         depleted: false,
         sticky_ok: true,
@@ -724,12 +724,12 @@ where
       req = req.bearer_auth(key.trim());
     }
   }
-  let resp = req.send().await.map_err(|e| format!("API 请求失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("API request failed: {e}"))?;
   if !resp.status().is_success() {
     let code = resp.status().as_u16();
     let txt = resp.text().await.unwrap_or_default();
     return Err(format!(
-      "API 返回 HTTP {code}：{}",
+      "API returned HTTP {code}: {}",
       txt.chars().take(180).collect::<String>()
     ));
   }
@@ -761,7 +761,7 @@ where
     }
   }
   if full.trim().is_empty() {
-    return Err("API 未返回有效文本内容".into());
+    return Err("API returned no valid text content".into());
   }
   Ok(full)
 }
@@ -779,7 +779,7 @@ where
     .as_deref()
     .map(str::trim)
     .filter(|s| !s.is_empty())
-    .ok_or_else(|| "未配置本地 CLI 命令".to_string())?;
+    .ok_or_else(|| "No local CLI command configured".to_string())?;
   let mut args: Vec<String> = Vec::new();
   let mut substituted = false;
   for a in &agent.args {
@@ -802,13 +802,13 @@ where
   }
   let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
     .await
-    .map_err(|_| "本地 CLI 执行超时".to_string())?
-    .map_err(|e| format!("启动 CLI 失败：{e}"))?;
+    .map_err(|_| "Local CLI timed out".to_string())?
+    .map_err(|e| format!("Failed to start CLI: {e}"))?;
   let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
   let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
   if !output.status.success() && stdout.is_empty() {
     return Err(if stderr.is_empty() {
-      format!("CLI 退出码 {:?}", output.status.code())
+      format!("CLI exit code {:?}", output.status.code())
     } else {
       stderr
     });
@@ -824,7 +824,7 @@ pub async fn execute_plugin_webhook(
   url_str: &str,
 ) -> Result<String, String> {
   if !action.url.starts_with("https://") && !action.url.starts_with("http://127.0.0.1") && !action.url.starts_with("http://localhost") {
-    return Err("Webhook 仅允许 HTTPS 或本机回环地址".into());
+    return Err("Webhooks must use HTTPS or a localhost address".into());
   }
   let client = reqwest::Client::builder()
     .timeout(Duration::from_secs(20))
@@ -847,7 +847,7 @@ pub async fn execute_plugin_webhook(
       .header("Content-Type", "application/json")
       .body(rendered);
   }
-  let resp = req.send().await.map_err(|e| format!("Webhook 请求失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("Webhook request failed: {e}"))?;
   let txt = resp.text().await.unwrap_or_default();
   Ok(txt)
 }
@@ -949,9 +949,9 @@ pub fn scan_local_skills_directory(dir: &Path) -> Vec<SkillRecord> {
 
 pub fn validate_custom_plugin_manifest(raw: &str) -> Result<PluginRecord, String> {
   let mut pl: PluginRecord =
-    serde_json::from_str(raw).map_err(|_| "插件清单 JSON 格式无效".to_string())?;
+    serde_json::from_str(raw).map_err(|_| "Invalid plugin manifest JSON".to_string())?;
   if pl.id.trim().is_empty() || pl.name.trim().is_empty() {
-    return Err("插件必须包含 id 与 name 字段".into());
+    return Err("Plugin must include id and name fields".into());
   }
   pl.builtin = false;
   pl.updated_at_ms = now_ms();
@@ -961,7 +961,7 @@ pub fn validate_custom_plugin_manifest(raw: &str) -> Result<PluginRecord, String
         && !w.url.starts_with("http://127.0.0.1")
         && !w.url.starts_with("http://localhost")
       {
-        return Err(format!("插件 Webhook「{}」仅允许 HTTPS 或 localhost", w.name));
+        return Err(format!("Plugin webhook \"{}\" must use HTTPS or localhost", w.name));
       }
     }
   }

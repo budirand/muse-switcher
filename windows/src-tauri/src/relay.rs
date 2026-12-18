@@ -170,30 +170,30 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
   let Some((ws_base, http_base)) = normalize_relay_base_url(raw_url) else {
     steps.push(json!({
       "id": "format",
-      "label": "中继地址格式",
+      "label": "Relay URL format",
       "ok": false,
-      "detail": "地址格式不正确，请填写如 wss://muse-switcher-relay.xxx.workers.dev"
+      "detail": "Invalid URL format — enter something like wss://muse-switcher-relay.xxx.workers.dev"
     }));
     return json!({
       "ok": false,
       "normalizedUrl": "",
-      "summary": "中继地址格式无效",
-      "hint": "请填写 Cloudflare Worker 部署完成后显示的 workers.dev 域名（支持直接粘贴 https:// 或 wss://）。",
+      "summary": "Invalid relay URL format",
+      "hint": "Enter the workers.dev domain shown after deploying the Cloudflare Worker (pasting https:// or wss:// both work).",
       "steps": steps
     });
   };
   steps.push(json!({
     "id": "format",
-    "label": "中继地址格式",
+    "label": "Relay URL format",
     "ok": true,
-    "detail": format!("已规范化为 {ws_base}")
+    "detail": format!("Normalized to {ws_base}")
   }));
 
   let client = match reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
     Ok(c) => c,
     Err(e) => {
-      steps.push(json!({ "id": "health", "label": "中继服务可达性 (/health)", "ok": false, "detail": e.to_string() }));
-      return json!({ "ok": false, "normalizedUrl": ws_base, "summary": "初始化网络检测失败", "hint": "请检查系统网络配置", "steps": steps });
+      steps.push(json!({ "id": "health", "label": "Relay service reachable (/health)", "ok": false, "detail": e.to_string() }));
+      return json!({ "ok": false, "normalizedUrl": ws_base, "summary": "Failed to initialize network check", "hint": "Check the system network configuration", "steps": steps });
     }
   };
   let t0 = std::time::Instant::now();
@@ -208,39 +208,39 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
       if code == 200 && service == "muse-switcher-relay" {
         steps.push(json!({
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachable (/health)",
           "ok": true,
           "ms": ms,
-          "detail": format!("已检测到 Muse Switcher 中继服务（{ms}ms）")
+          "detail": format!("Muse Switcher relay service detected ({ms} ms)")
         }));
       } else if code == 404 {
         steps.push(json!({
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachable (/health)",
           "ok": false,
           "ms": ms,
-          "detail": "返回 HTTP 404（未找到中继路由）"
+          "detail": "Returned HTTP 404 (relay route not found)"
         }));
         return json!({
           "ok": false,
           "normalizedUrl": ws_base,
-          "summary": "该域名上未部署 Muse 中继服务（HTTP 404）",
-          "hint": "请确认已进入仓库的 relay-worker 目录执行 npx wrangler deploy，而不是在根目录或 Cloudflare Pages 部署。",
+          "summary": "No Muse relay service deployed on this domain (HTTP 404)",
+          "hint": "Make sure you ran npx wrangler deploy inside the repo's relay-worker folder, not the root folder or Cloudflare Pages.",
           "steps": steps
         });
       } else {
         steps.push(json!({
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachable (/health)",
           "ok": false,
           "ms": ms,
-          "detail": format!("HTTP {code}，未检测到 Muse 中继服务")
+          "detail": format!("HTTP {code} — no Muse relay service detected")
         }));
         return json!({
           "ok": false,
           "normalizedUrl": ws_base,
-          "summary": format!("中继服务返回异常（HTTP {code}）"),
-          "hint": "请检查是否填错了域名，或 Worker 是否已正常上线。",
+          "summary": format!("Relay service returned an error (HTTP {code})"),
+          "hint": "Check the domain is correct and the Worker is deployed.",
           "steps": steps
         });
       }
@@ -249,16 +249,16 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
       let ms = t0.elapsed().as_millis() as u64;
       steps.push(json!({
         "id": "health",
-        "label": "中继服务可达性 (/health)",
+        "label": "Relay service reachable (/health)",
         "ok": false,
         "ms": ms,
-        "detail": format!("连接失败：{e}")
+        "detail": format!("Connection failed: {e}")
       }));
       return json!({
         "ok": false,
         "normalizedUrl": ws_base,
-        "summary": "无法连接到中继服务器",
-        "hint": "请确认电脑网络/代理畅通，且域名拼写正确。",
+        "summary": "Could not connect to the relay server",
+        "hint": "Check your network/proxy connection and that the domain is spelled correctly.",
         "steps": steps
       });
     }
@@ -278,7 +278,7 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
       let _ = stream.close(None).await;
       Ok::<(), String>(())
     } else {
-      Err("连接被服务器立即关闭".into())
+      Err("The server closed the connection immediately".into())
     }
   })
   .await;
@@ -288,15 +288,15 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
     Ok(Ok(())) => {
       steps.push(json!({
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Encrypted realtime channel handshake (WebSocket)",
         "ok": true,
         "ms": ws_ms,
-        "detail": format!("双向加密通道正常（握手 {ws_ms}ms，房间隔离已就绪）")
+        "detail": format!("Two-way encrypted channel OK (handshake {ws_ms} ms, room isolation ready)")
       }));
       json!({
         "ok": true,
         "normalizedUrl": ws_base,
-        "summary": format!("中继服务完全正常（延迟 {ws_ms}ms），可以扫码配对手机！"),
+        "summary": format!("Relay service is fully working (latency {ws_ms} ms) — you can scan the QR code to pair your phone!"),
         "hint": "",
         "steps": steps
       })
@@ -304,32 +304,32 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
     Ok(Err(e)) => {
       steps.push(json!({
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Encrypted realtime channel handshake (WebSocket)",
         "ok": false,
         "ms": ws_ms,
-        "detail": format!("WebSocket 握手失败：{e}")
+        "detail": format!("WebSocket handshake failed: {e}")
       }));
       json!({
         "ok": false,
         "normalizedUrl": ws_base,
-        "summary": "HTTP 可达但 WebSocket 通道握手失败",
-        "hint": "常见原因：1) 本地代理未开启 WebSocket 转发；2) Worker 未包含 Durable Objects（请在 relay-worker 目录重新执行 npx wrangler deploy）。",
+        "summary": "HTTP works but the WebSocket handshake failed",
+        "hint": "Common causes: 1) local proxy does not forward WebSockets; 2) Worker lacks Durable Objects (re-run npx wrangler deploy in the relay-worker folder).",
         "steps": steps
       })
     }
     Err(_) => {
       steps.push(json!({
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Encrypted realtime channel handshake (WebSocket)",
         "ok": false,
         "ms": ws_ms,
-        "detail": "等待中继握手响应超时（6秒）"
+        "detail": "Timed out waiting for the relay handshake (6s)"
       }));
       json!({
         "ok": false,
         "normalizedUrl": ws_base,
-        "summary": "WebSocket 握手超时",
-        "hint": "请检查代理/防火墙是否阻止了 WebSocket 连接。",
+        "summary": "WebSocket handshake timed out",
+        "hint": "Check whether your proxy/firewall blocks WebSocket connections.",
         "steps": steps
       })
     }
@@ -382,7 +382,7 @@ async fn run_lan_http_server(
       mgr
         .update_relay_state(&app, |st| {
           st.running = false;
-          st.error = Some(format!("无法监听端口 {port}：{e}"));
+          st.error = Some(format!("Could not listen on port {port}: {e}"));
         })
         .await;
       return;
@@ -595,7 +595,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
     _ => {
       mgr
         .update_relay_state(&app, |st| {
-          st.error = Some("端到端加密密钥无效，请点击重置配对密钥".into());
+          st.error = Some("Invalid end-to-end encryption key — click Reset pairing key".into());
         })
         .await;
       return;
@@ -743,7 +743,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
           .update_relay_state(&app, |st| {
             st.remote_connected = false;
             st.connected_peers = 0;
-            st.error = Some(format!("公网中继连接失败（{e}），正在重连…"));
+            st.error = Some(format!("Public relay connection failed ({e}), reconnecting…"));
           })
           .await;
       }

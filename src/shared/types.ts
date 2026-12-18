@@ -237,6 +237,7 @@ export interface GroupChatMessage {
   sender: MemberKey | null;
   senderName: string;
   content: string;
+  images?: string[];
   createdAtMs: number;
   status: GroupReplyStatus;
   targets: MemberKey[];
@@ -449,11 +450,14 @@ export interface TelegramBridgeConfigView {
   notifyOnComplete: boolean;
   notifyThresholdSecs: number;
   autoConnect: boolean;
+  memberBotTokenKeys?: string[];
+  memberBotUsernames?: Record<string, string>;
 }
 
 export interface TelegramBridgeState {
   status: "disconnected" | "connecting" | "connected" | "error";
   botUsername: string | null;
+  memberBots?: Record<string, string>;
   log: string[];
   error: string | null;
 }

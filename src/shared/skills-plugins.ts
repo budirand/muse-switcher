@@ -193,7 +193,7 @@ export function createDefaultBuiltinPlugins(nowMs = Date.now()): PluginRecord[] 
       name: "Telegram Bridge",
       version: "1.0.0",
       description:
-        "Connect a Telegram bot to your Muse group chat. Mention members with @shortname, split tasks per mention, stream replies, control with !commands. Only your configured chat ID is accepted.",
+        "Connect a Telegram bot to your Muse group chat. Mention members with @shortname, split tasks per mention, stream replies, control with !commands, optional separate bot per Muse for real @username mentions. Only your configured chat ID is accepted.",
       author: "Muse Switcher",
       builtin: true,
       enabled: false,

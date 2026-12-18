@@ -493,6 +493,43 @@ export function stripUiChrome(text: string): string {
   return lines.join("\n").trimEnd();
 }
 
+/** Image references embedded in a reply (markdown, sandbox://, bare image/media URLs). */
+export function extractImageRefs(text: string): string[] {
+  const out: string[] = [];
+  const push = (raw: string) => {
+    const u = (raw || "").trim().replace(/^[<"']+|[>"']+$/g, "").replace(/[)\],;]+$/, "");
+    if (!u || out.includes(u) || out.length >= 5) return;
+    out.push(u);
+  };
+  const md = /!\[[^\]]*\]\(\s*(?:<([^>]+)>|(\S+?)(?:\s+"[^"]*")?)\s*\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = md.exec(text)) !== null) push(m[1] || m[2] || "");
+  for (const token of text.split(/\s+/)) {
+    const t = token.replace(/^[([<"']+|[)\]>"']+$/g, "");
+    if (t.startsWith("sandbox://")) push(t);
+    else if (/^https?:\/\//i.test(t)) {
+      const lower = t.toLowerCase();
+      const path = lower.split(/[?#]/)[0];
+      const isImage = /\.(png|jpe?g|gif|webp|bmp)$/.test(path);
+      const isMedia = lower.includes("muse.ai") && /(\/media|\/image|\/file|attachment)/.test(lower);
+      if (isImage || isMedia) push(t);
+    }
+  }
+  return out;
+}
+
+/** Remove image markdown / bare image refs when sent as an attachment. */
+export function stripImageMarkdown(text: string): string {
+  let s = text.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
+  for (const r of extractImageRefs(text)) s = s.split(r).join("");
+  return s
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l, i, arr) => l.trim() !== "" || (i > 0 && arr[i - 1].trim() !== ""))
+    .join("\n")
+    .trim();
+}
+
 /** Short display name: user alias, else profile name, else email local part. */
 export function accountShortName(acc: {
   alias: string;

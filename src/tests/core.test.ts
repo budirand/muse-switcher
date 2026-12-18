@@ -25,6 +25,8 @@ import {
   extractImageRefs,
   stripImageMarkdown,
   accountShortName,
+  parseGroupCommand,
+  resolveGroupByName,
   selectAutoChannelAccount,
   stripRoutingMentions,
   summarizeLatestRoundForContext,
@@ -320,6 +322,54 @@ describe("Split tasks by mention", () => {
       accountShortName({ alias: "miozcojithv918@dropmail.us", autoAlias: true }),
       "miozcojithv918"
     );
+  });
+});
+
+describe("Remote group commands (/grup)", () => {
+  const groups = [
+    { id: "g1", name: "Brainstorm" },
+    { id: "g2", name: "Fishing Tycoon" },
+    { id: "g3", name: "Fishing" },
+    { id: "g4", name: "Roblox Obby" },
+  ];
+
+  it("parses list/switch/create/rename with ! and / prefixes", () => {
+    assert.deepEqual(parseGroupCommand("/grup"), { action: "list", arg: "" });
+    assert.deepEqual(parseGroupCommand("!grup"), { action: "list", arg: "" });
+    assert.deepEqual(parseGroupCommand("/grup Brainstorm"), { action: "switch", arg: "Brainstorm" });
+    assert.deepEqual(parseGroupCommand("!grup fishing tycoon"), { action: "switch", arg: "fishing tycoon" });
+    assert.deepEqual(parseGroupCommand("/grup-baru Topik Baru"), { action: "create", arg: "Topik Baru" });
+    // Telegram menu form (hyphen not allowed in Bot API commands)
+    assert.deepEqual(parseGroupCommand("/grup_baru Topik Baru"), { action: "create", arg: "Topik Baru" });
+    assert.deepEqual(parseGroupCommand("/grup_rename Nama Lain"), { action: "rename", arg: "Nama Lain" });
+    assert.deepEqual(parseGroupCommand("/grup-rename Nama Lain"), { action: "rename", arg: "Nama Lain" });
+    // Telegram @botname suffix
+    assert.deepEqual(parseGroupCommand("/grup@musehra_bot"), { action: "list", arg: "" });
+    assert.deepEqual(parseGroupCommand("/grup_baru@musehra_bot Fishing"), { action: "create", arg: "Fishing" });
+    assert.equal(parseGroupCommand("halo grup"), null);
+    assert.equal(parseGroupCommand("/daftar"), null);
+    assert.equal(parseGroupCommand("/grupkan sesuatu"), null);
+  });
+
+  it("resolves exact before partial, case-insensitive", () => {
+    const exact = resolveGroupByName(groups, "fishing");
+    assert.equal(exact.status, "found");
+    if (exact.status === "found") assert.equal(exact.group.id, "g3");
+    const partial = resolveGroupByName(groups, "brain");
+    assert.equal(partial.status, "found");
+    if (partial.status === "found") assert.equal(partial.group.id, "g1");
+    const upper = resolveGroupByName(groups, "ROBLOX");
+    assert.equal(upper.status, "found");
+  });
+
+  it("reports ambiguous partials and misses", () => {
+    const amb = resolveGroupByName(groups, "fish");
+    // "fish" is a partial of both Fishing Tycoon and Fishing, but
+    // neither is exact, so it must not guess.
+    assert.equal(amb.status, "ambiguous");
+    if (amb.status === "ambiguous") assert.equal(amb.candidates.length, 2);
+    assert.equal(resolveGroupByName(groups, "tidak ada").status, "none");
+    assert.equal(resolveGroupByName(groups, "").status, "none");
   });
 });
 

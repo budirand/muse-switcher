@@ -81,6 +81,9 @@ export function parseAtMentions(
       if (mLen !== null) {
         const lastChar = item.alias[item.alias.length - 1];
         const nextChar = after[mLen];
+        // "@mio@dropmail.us" is an email token, not a mention of the
+        // short alias "mio" (full-email alias, sorted first, wins).
+        if (nextChar === "@") continue;
         if (isAsciiAlnum(lastChar) && isAsciiAlnum(nextChar)) continue;
         if (!mentionedKeys.some((k) => memberKeysEqual(k, item.key))) {
           mentionedKeys.push(item.key);
@@ -196,7 +199,7 @@ export function splitMentionTasks(
       const prev = idx > 0 ? content[idx - 1] : undefined;
       const next = content[idx + needle.length];
       const lastChar = alias[alias.length - 1];
-      if (!isAsciiAlnum(prev) && !(isAsciiAlnum(lastChar) && isAsciiAlnum(next))) {
+      if (!isAsciiAlnum(prev) && next !== "@" && !(isAsciiAlnum(lastChar) && isAsciiAlnum(next))) {
         hits.push({ start: idx, end: idx + needle.length, member });
       }
       from = idx + needle.length;
@@ -467,3 +470,39 @@ export function summarizeLatestRoundForContext(group: GroupChatRecord): string |
 }
 
 export { AUTO_ROUTE_COOLDOWN_MS };
+
+const UI_CHROME_LINES = new Set([
+  "muse", "connected", "approvals history", "approvals", "idle",
+  "copy", "copy code", "regenerate", "retry", "share", "edit",
+  "like", "dislike", "消息", "已连接", "已阅读", "检查下载",
+  "复制", "重新生成", "重试", "分享", "编辑",
+]);
+
+/**
+ * Strips scraped muse.ai UI chrome (exact standalone lines in the
+ * trailing block, e.g. "Muse\nConnected\nApprovals history") from a
+ * reply. Mirrors strip_ui_chrome in windows group_engine.rs.
+ */
+export function stripUiChrome(text: string): string {
+  const lines = text.trimEnd().split(/\r?\n/);
+  while (lines.length > 0) {
+    const t = lines[lines.length - 1].trim().replace(/[.\u2026\s]+$/, "").toLowerCase();
+    if (t === "" || UI_CHROME_LINES.has(t)) lines.pop();
+    else break;
+  }
+  return lines.join("\n").trimEnd();
+}
+
+/** Short display name: user alias, else profile name, else email local part. */
+export function accountShortName(acc: {
+  alias: string;
+  displayName?: string | null;
+  autoAlias?: boolean;
+}): string {
+  const alias = (acc.alias || "").trim();
+  if (!acc.autoAlias && alias && !alias.includes("@")) return alias;
+  const dn = (acc.displayName || "").trim();
+  if (dn && !dn.includes("@")) return dn;
+  const local = alias.split("@")[0];
+  return local || alias || "Muse";
+}

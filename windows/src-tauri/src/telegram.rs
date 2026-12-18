@@ -256,6 +256,9 @@ pub async fn set_my_commands(token: &str) -> Result<(), String> {
     { "command": "review", "description": "Mode Review Flow: /review <topik>" },
     { "command": "a2a", "description": "Mode A2A handoff: /a2a <topik>" },
     { "command": "semua", "description": "Semua anggota menjawab: /semua <pesan>" },
+    { "command": "grup", "description": "Daftar grup / pindah grup: /grup <nama>" },
+    { "command": "grup_baru", "description": "Buat grup baru: /grup_baru <nama>" },
+    { "command": "grup_rename", "description": "Ganti nama grup aktif: /grup_rename <nama>" },
     { "command": "help", "description": "Bantuan perintah" }
   ]);
   api_call(token, "setMyCommands", json!({ "commands": commands }), 30).await?;

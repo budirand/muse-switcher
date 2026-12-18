@@ -5611,6 +5611,330 @@ impl AppManager {
     }
   }
 
+
+  /// Remote group-management commands shared by both bridges:
+  /// /grup (list), /grup <name> (switch this bridge's group),
+  /// /grup-baru <name> (create + switch), /grup-rename <name>.
+  /// Telegram's command menu cannot contain "-", so grup_baru /
+  /// grup_rename aliases are accepted everywhere. Mirrors
+  /// parseGroupCommand/resolveGroupByName in src/shared/group-engine.ts.
+  fn parse_group_command(text: &str) -> Option<(&'static str, String)> {
+    let trimmed = text.trim();
+    let body = trimmed.strip_prefix('!').or_else(|| trimmed.strip_prefix('/'))?;
+    let mut parts = body.splitn(2, char::is_whitespace);
+    let name_raw = parts.next().unwrap_or("").to_lowercase();
+    // Strip a Telegram @botname suffix: /grup@musehra_bot
+    let name = name_raw
+      .split('@')
+      .next()
+      .unwrap_or("")
+      .replace('_', "-");
+    // Drop Discord mention markup tokens from the argument.
+    let arg = parts
+      .next()
+      .unwrap_or("")
+      .split_whitespace()
+      .filter(|t| !t.starts_with("<@"))
+      .collect::<Vec<_>>()
+      .join(" ")
+      .trim()
+      .trim_matches('"')
+      .trim()
+      .to_string();
+    match name.as_str() {
+      "grup" | "group" => Some((if arg.is_empty() { "list" } else { "switch" }, arg)),
+      "grup-baru" | "group-baru" | "grupbaru" => Some(("create", arg)),
+      "grup-rename" | "group-rename" => Some(("rename", arg)),
+      _ => None,
+    }
+  }
+
+  fn group_member_names_locked(st: &InnerState, group: &GroupChatRecord) -> Vec<String> {
+    group
+      .members
+      .iter()
+      .map(|m| {
+        if m.kind == "muse" {
+          st.store
+            .accounts
+            .iter()
+            .find(|a| a.id == m.id)
+            .map(|a| a.short_name())
+            .unwrap_or_else(|| m.id.clone())
+        } else {
+          st.store
+            .external_agents
+            .iter()
+            .find(|e| e.id == m.id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| m.id.clone())
+        }
+      })
+      .collect()
+  }
+
+  /// Handle a /grup* command for one bridge ("discord" | "telegram").
+  /// Returns the reply text, or None when the text is not a group
+  /// command. Switching/creating only changes this bridge's
+  /// configured group_id; other groups and their history are untouched.
+  async fn bridge_group_command(
+    &self,
+    app: &AppHandle,
+    bridge: &str,
+    text: &str,
+  ) -> Option<String> {
+    let (action, arg) = Self::parse_group_command(text)?;
+    let label = if bridge == "discord" { "Discord" } else { "Telegram" };
+    let (reply, changed) = {
+      let mut st = self.inner.lock().await;
+      let configured = if bridge == "discord" {
+        st.store.discord_bridge.group_id.clone()
+      } else {
+        st.store.telegram_bridge.group_id.clone()
+      };
+      // Group this bridge effectively uses right now (configured,
+      // else desktop-active, else first) — same fallback as dispatch.
+      let current_id: Option<String> = if !configured.is_empty()
+        && st.store.group_chats.iter().any(|g| g.id == configured)
+      {
+        Some(configured.clone())
+      } else if let Some(active) = &st.active_group_id {
+        if st.store.group_chats.iter().any(|g| &g.id == active) {
+          Some(active.clone())
+        } else {
+          st.store.group_chats.first().map(|g| g.id.clone())
+        }
+      } else {
+        st.store.group_chats.first().map(|g| g.id.clone())
+      };
+      let set_bridge_group = |st: &mut InnerState, gid: &str| {
+        if bridge == "discord" {
+          st.store.discord_bridge.group_id = gid.to_string();
+        } else {
+          st.store.telegram_bridge.group_id = gid.to_string();
+        }
+      };
+      match action {
+        "list" => {
+          if st.store.group_chats.is_empty() {
+            (
+              "Belum ada grup chat. Buat dengan /grup-baru <nama>.".to_string(),
+              false,
+            )
+          } else {
+            let mut lines = vec![format!("Grup chat (bridge {label}):")];
+            for g in &st.store.group_chats {
+              let names = Self::group_member_names_locked(&st, g);
+              let active = current_id.as_deref() == Some(g.id.as_str());
+              lines.push(format!(
+                "{} {}{} — {}",
+                if active { "▶" } else { "•" },
+                g.name,
+                if active { " (aktif)" } else { "" },
+                if names.is_empty() {
+                  "tanpa anggota".to_string()
+                } else {
+                  names.join(", ")
+                }
+              ));
+            }
+            lines.push(
+              "Pindah: /grup <nama> · Baru: /grup-baru <nama> · Ganti nama grup aktif: /grup-rename <nama>"
+                .to_string(),
+            );
+            (lines.join("\n"), false)
+          }
+        }
+        "switch" => {
+          let q = arg.to_lowercase();
+          let exact: Vec<GroupChatRecord> = st
+            .store
+            .group_chats
+            .iter()
+            .filter(|g| g.name.trim().to_lowercase() == q)
+            .cloned()
+            .collect();
+          let candidates: Vec<GroupChatRecord> = if !exact.is_empty() {
+            exact
+          } else {
+            st.store
+              .group_chats
+              .iter()
+              .filter(|g| g.name.to_lowercase().contains(&q))
+              .cloned()
+              .collect()
+          };
+          match candidates.len() {
+            1 => {
+              let g = candidates[0].clone();
+              let names = Self::group_member_names_locked(&st, &g);
+              set_bridge_group(&mut st, &g.id);
+              (
+                format!(
+                  "✅ Bridge {label} sekarang memakai grup \"{}\" ({}). Riwayat grup lama tetap tersimpan.",
+                  g.name,
+                  names.join(", ")
+                ),
+                true,
+              )
+            }
+            0 => {
+              let avail: Vec<String> =
+                st.store.group_chats.iter().map(|g| g.name.clone()).collect();
+              (
+                format!(
+                  "Grup \"{arg}\" tidak ditemukan. Yang ada: {}. Buat baru: /grup-baru {arg}",
+                  if avail.is_empty() {
+                    "(belum ada)".to_string()
+                  } else {
+                    avail.join(", ")
+                  }
+                ),
+                false,
+              )
+            }
+            _ => (
+              format!(
+                "\"{arg}\" cocok dengan beberapa grup: {}. Ketik nama lengkapnya: /grup <nama lengkap>",
+                candidates
+                  .iter()
+                  .map(|g| g.name.clone())
+                  .collect::<Vec<_>>()
+                  .join(", ")
+              ),
+              false,
+            ),
+          }
+        }
+        "create" => {
+          let name: String = arg.chars().take(80).collect();
+          if name.trim().is_empty() {
+            ("Usage: /grup-baru <nama grup>".to_string(), false)
+          } else if st
+            .store
+            .group_chats
+            .iter()
+            .any(|g| g.name.trim().to_lowercase() == name.trim().to_lowercase())
+          {
+            (
+              format!(
+                "Grup \"{}\" sudah ada. Pindah ke sana: /grup {}",
+                name.trim(),
+                name.trim()
+              ),
+              false,
+            )
+          } else if st.store.accounts.is_empty() {
+            (
+              "Belum ada akun Muse, jadi grup baru tidak bisa dibuat.".to_string(),
+              false,
+            )
+          } else {
+            let members: Vec<MemberKey> = st
+              .store
+              .accounts
+              .iter()
+              .map(|a| MemberKey {
+                kind: "muse".into(),
+                id: a.id.clone(),
+              })
+              .collect();
+            let gid = uuid::Uuid::new_v4().to_string();
+            // Append (not insert at 0) so the other bridge's
+            // "active / first group" fallback does not move.
+            st.store.group_chats.push(GroupChatRecord {
+              id: gid.clone(),
+              name: name.trim().to_string(),
+              members,
+              created_at_ms: now_ms(),
+              messages: vec![],
+              shared_context: String::new(),
+              shared_skills: vec![],
+              member_roles: vec![],
+              workflow_mode: "parallel".into(),
+              max_relay_hops: 2,
+              thread_bindings: HashMap::new(),
+            });
+            let names = st
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == gid)
+              .map(|g| Self::group_member_names_locked(&st, g))
+              .unwrap_or_default();
+            set_bridge_group(&mut st, &gid);
+            (
+              format!(
+                "✅ Grup baru \"{}\" dibuat (anggota: {}) dan bridge {label} sekarang memakainya. Grup lama tetap tersimpan, balik dengan /grup <nama lama>.",
+                name.trim(),
+                names.join(", ")
+              ),
+              true,
+            )
+          }
+        }
+        _ => {
+          // rename
+          let name: String = arg.chars().take(80).collect();
+          if name.trim().is_empty() {
+            ("Usage: /grup-rename <nama baru>".to_string(), false)
+          } else if current_id.is_none() {
+            (
+              "Belum ada grup chat. Buat dengan /grup-baru <nama>.".to_string(),
+              false,
+            )
+          } else if st.store.group_chats.iter().any(|g| {
+            Some(g.id.as_str()) != current_id.as_deref()
+              && g.name.trim().to_lowercase() == name.trim().to_lowercase()
+          }) {
+            (
+              format!(
+                "Nama \"{}\" sudah dipakai grup lain. Pindah ke sana: /grup {}",
+                name.trim(),
+                name.trim()
+              ),
+              false,
+            )
+          } else {
+            let gid = current_id.clone().unwrap_or_default();
+            let old_name = st
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == gid)
+              .map(|g| g.name.clone())
+              .unwrap_or_default();
+            if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == gid) {
+              g.name = name.trim().to_string();
+            }
+            // Pin this bridge to the renamed group even when it was
+            // only the active/first fallback before.
+            set_bridge_group(&mut st, &gid);
+            (
+              format!(
+                "✅ Grup \"{old_name}\" diganti nama jadi \"{}\". Bridge {label} tetap memakai grup ini.",
+                name.trim()
+              ),
+              true,
+            )
+          }
+        }
+      }
+    };
+    if changed {
+      // Persist + snapshot so Configure dropdowns reflect the new /
+      // selected group immediately.
+      self.persist_and_emit(app).await;
+      let log_line = format!("Group command via {label}: {reply}");
+      if bridge == "discord" {
+        self.discord_log(app, log_line).await;
+      } else {
+        self.telegram_log(app, log_line).await;
+      }
+    }
+    Some(reply)
+  }
+
   fn discord_group_locked(st: &InnerState) -> Option<GroupChatRecord> {
     let gid = &st.store.discord_bridge.group_id;
     if !gid.is_empty() {
@@ -6072,6 +6396,46 @@ impl AppManager {
     if channel_id != cfg_channel && mapping.is_none() {
       return;
     }
+    // Remote group commands (/grup, /grup-baru, /grup-rename) run
+    // before the group/eligible requirements so /grup-baru also
+    // works when no group exists yet. Dedup: the main bot owns the
+    // command when connected; with only member bots, the member bot
+    // with the smallest key_id owns it so it executes exactly once.
+    if Self::parse_group_command(&content_raw).is_some() {
+      let owner = {
+        let rt = self.discord.lock().await;
+        match &kind {
+          GatewayKind::Main => true,
+          GatewayKind::Member(key_id) => {
+            rt.main_bot_user.is_none()
+              && rt.member_bot_users.keys().min() == Some(key_id)
+          }
+        }
+      };
+      if owner {
+        if let Some(reply) = self.bridge_group_command(app, "discord", &content_raw).await {
+          // Reply via the bot that owns the command when it is a
+          // member bot; discord_send_plain picks an arbitrary token.
+          let mut sent = false;
+          if let GatewayKind::Member(key_id) = &kind {
+            let (_main, member_tokens, _dir) = self.discord_tokens().await;
+            if let Some(tok) = member_tokens.get(key_id) {
+              sent = true;
+              for chunk in discord::chunk_text(&reply, 1900) {
+                if discord::send_bot_message(tok, &channel_id, &chunk).await.is_err() {
+                  sent = false;
+                  break;
+                }
+              }
+            }
+          }
+          if !sent {
+            self.discord_send_plain(&channel_id, &reply).await;
+          }
+        }
+      }
+      return;
+    }
     let Some(group) = group else {
       self.discord_send_plain(&channel_id, "No group chat exists in Muse Switcher yet.")
         .await;
@@ -6305,7 +6669,7 @@ impl AppManager {
         "help" => {
           self.discord_send_plain(
             &channel_id,
-            "Commands: !daftar · !kuota (/quota) · !syncroles · !stop @member · !baru @member\nModes: !parallel <topic> · !review <topic> · !a2a <topic> · !semua <message> (/ prefix works too)\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
+            "Commands: !daftar · !kuota (/quota) · !syncroles · !stop @member · !baru @member\nGrup: !grup (daftar) · !grup <nama> (pindah) · !grup-baru <nama> · !grup-rename <nama>\nModes: !parallel <topic> · !review <topic> · !a2a <topic> · !semua <message> (/ prefix works too)\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
           )
           .await;
           return;
@@ -7018,6 +7382,45 @@ impl AppManager {
         .await;
       return;
     }
+    // Remote group commands (/grup, /grup_baru, /grup_rename) run
+    // before the group/eligible requirements so /grup_baru also
+    // works when no group exists yet, and from a member bot whose
+    // account is not in the current group. Dedup in group chats:
+    // a mentioned member bot owns it, else the main bot, else the
+    // member bot with the smallest key_id (exactly one execution).
+    if Self::parse_group_command(&text).is_some() {
+      let owner = if chat_type == "private" {
+        true
+      } else {
+        let lower = text.to_lowercase();
+        let mentioned: Vec<String> = bot_usernames
+          .iter()
+          .filter(|(_k, username)| {
+            !username.is_empty() && lower.contains(&format!("@{}", username.to_lowercase()))
+          })
+          .map(|(k, _u)| k.clone())
+          .collect();
+        match &kind {
+          telegram::TelegramBotKind::Main => mentioned.is_empty(),
+          telegram::TelegramBotKind::Member(key) => {
+            if mentioned.contains(key) {
+              true
+            } else if !mentioned.is_empty() {
+              false
+            } else {
+              let (main_token, member_tokens, _dir) = self.telegram_tokens().await;
+              main_token.is_empty() && member_tokens.keys().min() == Some(key)
+            }
+          }
+        }
+      };
+      if owner {
+        if let Some(reply) = self.bridge_group_command(app, "telegram", &text).await {
+          self.telegram_send_plain_with(&origin_token, &chat_id, &reply).await;
+        }
+      }
+      return;
+    }
     let Some(group) = group else {
       self.telegram_send_plain_with(&origin_token, &chat_id, "No group chat exists in Muse Switcher yet.").await;
       return;
@@ -7130,7 +7533,7 @@ impl AppManager {
           self.telegram_send_plain_with(
             &origin_token,
             &chat_id,
-            "Commands: /daftar · /kuota (/quota) · /stop @member · /baru @member\nModes: /parallel <topik> · /review <topik> · /a2a <topik> · /semua <pesan>\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
+            "Commands: /daftar · /kuota (/quota) · /stop @member · /baru @member\nGrup: /grup (daftar) · /grup <nama> (pindah) · /grup_baru <nama> · /grup_rename <nama>\nModes: /parallel <topik> · /review <topik> · /a2a <topik> · /semua <pesan>\nMention @member / @semua to assign tasks; split tasks per mention works here too.",
           )
           .await;
           return;

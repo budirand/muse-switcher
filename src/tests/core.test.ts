@@ -22,6 +22,8 @@ import {
   splitMentionTasks,
   buildSplitTaskContent,
   stripUiChrome,
+  extractImageRefs,
+  stripImageMarkdown,
   accountShortName,
   selectAutoChannelAccount,
   stripRoutingMentions,
@@ -365,6 +367,7 @@ describe("Skills (SKILL.md) & Plugins management", () => {
     assert.equal(telegram?.name, "Telegram Bridge");
     assert.equal(telegram?.builtin, true);
     assert.equal(telegram?.enabled, false);
+    assert.match(telegram?.description || "", /separate bot per Muse/);
   });
 });
 
@@ -414,5 +417,28 @@ describe("Encrypted backup, legacy extension import, site adapters & external tr
     const resolved = resolveAdapterForHost(overrides, "muse.ai");
     assert.equal(resolved.name, "Muse Custom");
     assert.deepEqual(resolved.composerSelectors, ["#my-box"]);
+  });
+});
+
+
+describe("Reply image refs", () => {
+  it("extracts markdown, sandbox, and bare image URLs", () => {
+    const text = [
+      "Ini gajahnya:",
+      "![gajah terbang](https://muse.ai/media/abc123)",
+      "sandbox://workspace/gajah.png",
+      "lihat https://example.com/pic.jpg?x=1 dan https://example.com/page",
+    ].join("\n");
+    assert.deepEqual(extractImageRefs(text), [
+      "https://muse.ai/media/abc123",
+      "sandbox://workspace/gajah.png",
+      "https://example.com/pic.jpg?x=1",
+    ]);
+  });
+
+  it("strips image markdown when sent as attachment", () => {
+    const text = "Ini gajahnya:\n\n![gajah](https://muse.ai/media/abc123)\n\nBagus kan?";
+    assert.equal(stripImageMarkdown(text), "Ini gajahnya:\n\nBagus kan?");
+    assert.equal(stripImageMarkdown("![x](sandbox://a/b.png)"), "");
   });
 });

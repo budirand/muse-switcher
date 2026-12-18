@@ -19,6 +19,8 @@ import {
   buildGroupMemberPrompt,
   buildReviewStageInstruction,
   parseAtMentions,
+  splitMentionTasks,
+  buildSplitTaskContent,
   selectAutoChannelAccount,
   stripRoutingMentions,
   summarizeLatestRoundForContext,
@@ -220,6 +222,45 @@ describe("Group chat mentions, workflows & summarization", () => {
 
     const summary = summarizeLatestRoundForContext(group);
     assert.ok(summary && summary.includes("Muse一号") && summary.includes("双层 LRU"));
+  });
+});
+
+describe("Split tasks by mention", () => {
+  const eligible = [
+    { key: { kind: "muse" as const, id: "m1" }, alias: "mio" },
+    { key: { kind: "muse" as const, id: "m2" }, alias: "yer" },
+    { key: { kind: "muse" as const, id: "m3" }, alias: "Musang king" },
+  ];
+
+  it("splits one message into per-member tasks with shared context", () => {
+    const r = splitMentionTasks("Project X: @mio do task A, @yer do task B", eligible);
+    assert.ok(r);
+    assert.equal(r.sharedContext, "Project X");
+    assert.equal(r.assignments.length, 2);
+    assert.equal(r.assignments[0].alias, "mio");
+    assert.equal(r.assignments[0].task, "do task A");
+    assert.equal(r.assignments[1].task, "do task B");
+    assert.equal(
+      buildSplitTaskContent(r.sharedContext, r.assignments[0].task),
+      "[Shared context]\nProject X\n\n[Your task]\ndo task A"
+    );
+    assert.equal(buildSplitTaskContent("", "do task A"), "do task A");
+  });
+
+  it("handles names with spaces and repeated mentions", () => {
+    const r = splitMentionTasks("@Musang king review the draft @mio fix the bug @mio also add tests", eligible);
+    assert.ok(r);
+    assert.equal(r.assignments.length, 2);
+    assert.equal(r.assignments[1].task, "fix the bug\nalso add tests");
+  });
+
+  it("falls back (null) on ambiguous messages", () => {
+    assert.equal(splitMentionTasks("@mio only one mention here", eligible), null);
+    assert.equal(splitMentionTasks("@mio @yer do task B", eligible), null);
+    assert.equal(splitMentionTasks("@all @mio task A @yer task B", eligible), null);
+    assert.equal(splitMentionTasks("@Muse @mio task A @yer task B", eligible), null);
+    assert.equal(splitMentionTasks("no mentions at all", eligible), null);
+    assert.equal(splitMentionTasks("email mio@example.com and @yer task", eligible), null);
   });
 });
 

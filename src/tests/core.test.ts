@@ -21,6 +21,8 @@ import {
   parseAtMentions,
   splitMentionTasks,
   buildSplitTaskContent,
+  stripUiChrome,
+  accountShortName,
   selectAutoChannelAccount,
   stripRoutingMentions,
   summarizeLatestRoundForContext,
@@ -261,6 +263,61 @@ describe("Split tasks by mention", () => {
     assert.equal(splitMentionTasks("@Muse @mio task A @yer task B", eligible), null);
     assert.equal(splitMentionTasks("no mentions at all", eligible), null);
     assert.equal(splitMentionTasks("email mio@example.com and @yer task", eligible), null);
+  });
+
+  it("routes email aliases to exactly the mentioned member", () => {
+    const emailEligible = [
+      { key: { kind: "muse" as const, id: "m1" }, alias: "miozcojithv918@dropmail.us" },
+      { key: { kind: "muse" as const, id: "m2" }, alias: "yerpastodha3@dropmail.us" },
+    ];
+    const one = parseAtMentions("@miozcojithv918@dropmail.us halo", emailEligible);
+    assert.equal(one.mentionAll, false);
+    assert.deepEqual(one.mentionedKeys, [emailEligible[0].key]);
+    assert.deepEqual(one.mentionedChannels, []);
+    const two = parseAtMentions("@yerpastodha3@dropmail.us haloo", emailEligible);
+    assert.deepEqual(two.mentionedKeys, [emailEligible[1].key]);
+    const split = splitMentionTasks(
+      "@miozcojithv918@dropmail.us do A, @yerpastodha3@dropmail.us do B",
+      emailEligible
+    );
+    assert.ok(split);
+    assert.equal(split.assignments.length, 2);
+    assert.equal(split.assignments[0].task, "do A");
+    assert.equal(split.assignments[1].task, "do B");
+    // Short alias must not match inside an email token.
+    const shortEligible = [
+      { key: { kind: "muse" as const, id: "m1" }, alias: "mio" },
+      { key: { kind: "muse" as const, id: "m2" }, alias: "yer" },
+    ];
+    assert.deepEqual(
+      parseAtMentions("@mio@dropmail.us halo", shortEligible).mentionedKeys,
+      []
+    );
+  });
+
+  it("strips trailing muse.ai UI chrome lines only", () => {
+    assert.equal(
+      stripUiChrome("Halo juga, Brody!\nMuse\nConnected\nApprovals history"),
+      "Halo juga, Brody!"
+    );
+    assert.equal(stripUiChrome("Connected to the server is fine"), "Connected to the server is fine");
+    assert.equal(
+      stripUiChrome("Muse is connected.\nApprovals history matters here"),
+      "Muse is connected.\nApprovals history matters here"
+    );
+    assert.equal(stripUiChrome("Muse\nConnected\nApprovals history"), "");
+  });
+
+  it("prefers short names over email aliases", () => {
+    assert.equal(accountShortName({ alias: "mio", autoAlias: false }), "mio");
+    assert.equal(
+      accountShortName({ alias: "miozcojithv918@dropmail.us", autoAlias: true, displayName: "Mio" }),
+      "Mio"
+    );
+    assert.equal(
+      accountShortName({ alias: "miozcojithv918@dropmail.us", autoAlias: true }),
+      "miozcojithv918"
+    );
   });
 });
 
